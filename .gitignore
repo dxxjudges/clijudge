@@ -9,3 +9,5 @@ judge_tests
 prebuilds/
 dist/
 *.tgz
+npm/prebuilds/
+npm/LICENSE

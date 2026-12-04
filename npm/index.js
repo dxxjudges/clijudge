@@ -1,0 +1,147 @@
+'use strict';
+
+// dxx-judge-kernel — Node.js wrapper around the CliJudge sandbox kernel.
+// The native kernel binary is spawned once per run(); the request and result
+// are exchanged as a single JSON object over stdin/stdout.
+
+const { spawnSync } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+
+const root = __dirname;
+
+function binaryPath() {
+  if (process.platform === 'win32') {
+    if (process.arch === 'arm64') {
+      return path.join(root, 'prebuilds', 'windows-arm64', 'dxx-judge-kernel-windows-arm64.exe');
+    }
+    if (process.arch === 'x64') {
+      return path.join(root, 'prebuilds', 'windows', 'dxx-judge-kernel.exe');
+    }
+    throw new Error('dxx-judge-kernel: unsupported platform win32/' + process.arch);
+  }
+  if (process.platform === 'linux' || process.platform === 'android') {
+    const isAndroid = process.platform === 'android'
+      || fs.existsSync('/system/bin/linker64') || fs.existsSync('/system/bin/linker');
+    if (isAndroid) {
+      if (process.arch === 'arm64') {
+        return path.join(root, 'prebuilds', 'android-arm64', 'dxx-judge-kernel-android-arm64.bin');
+      }
+      throw new Error('dxx-judge-kernel: unsupported platform android/' + process.arch + ' (supported: arm64)');
+    }
+    if (process.arch === 'arm64') {
+      return path.join(root, 'prebuilds', 'linux-arm64', 'dxx-judge-kernel-linux-arm64.bin');
+    }
+    if (process.arch === 'x64') {
+      return path.join(root, 'prebuilds', 'linux', 'dxx-judge-kernel-linux.bin');
+    }
+    throw new Error('dxx-judge-kernel: unsupported platform linux/' + process.arch + ' (supported: x64, arm64)');
+  }
+  throw new Error('dxx-judge-kernel: unsupported platform "' + process.platform + '"');
+}
+
+function locateBinary() {
+  const bin = binaryPath();
+  if (!fs.existsSync(bin)) {
+    throw new Error('dxx-judge-kernel: prebuilt binary missing: ' + bin);
+  }
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(bin, 0o755); } catch (e) { /* best effort */ }
+  }
+  return bin;
+}
+
+function decode(res, encoding) {
+  const buf = Buffer.from(res || '', 'base64');
+  return encoding === 'buffer' ? buf : buf.toString(encoding || 'utf8');
+}
+
+function normalize(res, encoding) {
+  const signal = res.signal || 'null';
+  return {
+    exitCode: res.exitCode,
+    signal,
+    timedOut: signal === 'SIGKILL',
+    memoryExceeded: signal === 'MEMORY_LIMIT',
+    outputExceeded: signal === 'OUTPUT_LIMIT',
+    processLimitExceeded: signal === 'PROC_LIMIT',
+    timeMs: res.timeMs,
+    memoryKB: res.memoryKB,
+    stdout: decode(res.stdout, encoding),
+    stderr: decode(res.stderr, encoding),
+    stdoutTruncated: !!res.stdoutTruncated,
+    stderrTruncated: !!res.stderrTruncated
+  };
+}
+
+function buildRequest(options) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('dxx-judge-kernel: options object is required');
+  }
+  if (typeof options.exe !== 'string' || options.exe.length === 0) {
+    throw new TypeError('dxx-judge-kernel: options.exe must be a non-empty string');
+  }
+  const req = Object.assign({}, options);
+  delete req.encoding;
+  return req;
+}
+
+/**
+ * Run an executable inside the CliJudge sandbox (synchronous).
+ *
+ * @param {object} options
+ * @param {string} options.exe              executable path
+ * @param {string[]} [options.args]         arguments
+ * @param {string} [options.cwd]            working directory (a temp dir is used by default)
+ * @param {string} [options.stdin]          data written to the child's stdin
+ * @param {Object<string,string>} [options.env]
+ * @param {number} [options.timeLimitMs=2000]
+ * @param {number} [options.memoryLimitMB=256]
+ * @param {number} [options.maxProcesses=1]
+ * @param {number} [options.outputLimitBytes=0]
+ * @param {boolean} [options.trusted=false] relax isolation (compilers / SPJ only)
+ * @param {'utf8'|'buffer'} [options.encoding='utf8']
+ * @returns {{exitCode:number,signal:string,timedOut:boolean,memoryExceeded:boolean,
+ *            outputExceeded:boolean,processLimitExceeded:boolean,timeMs:number,
+ *            memoryKB:number,stdout:string|Buffer,stderr:string|Buffer,
+ *            stdoutTruncated:boolean,stderrTruncated:boolean}}
+ */
+function run(options) {
+  const req = buildRequest(options);
+  const bin = locateBinary();
+  const r = spawnSync(bin, [], {
+    input: JSON.stringify(req),
+    maxBuffer: 128 * 1024 * 1024,
+    windowsHide: true
+  });
+  if (r.error) throw r.error;
+  const raw = r.stdout ? r.stdout.toString('utf8') : '';
+  let res;
+  try {
+    res = JSON.parse(raw);
+  } catch (e) {
+    throw new Error('dxx-judge-kernel: invalid response from kernel: ' + raw.slice(0, 200));
+  }
+  if (!res.ok) {
+    const err = new Error(res.error || 'dxx-judge-kernel: sandbox failed (signal ' + (res.signal || 'null') + ')');
+    err.signal = res.signal;
+    throw err;
+  }
+  return normalize(res, options.encoding);
+}
+
+/**
+ * Promise-based variant of run().
+ * @returns {Promise<ReturnType<typeof run>>}
+ */
+function runAsync(options) {
+  return new Promise((resolve, reject) => {
+    try {
+      resolve(run(options));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+module.exports = { run, runAsync, binaryPath };

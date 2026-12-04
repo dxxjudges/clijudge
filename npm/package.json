@@ -1,0 +1,39 @@
+{
+  "name": "dxx-judge-kernel",
+  "version": "1.1.9",
+  "description": "CliJudge sandbox kernel for Node.js: run untrusted executables with time/memory/process limits",
+  "keywords": [
+    "sandbox",
+    "judge",
+    "oj",
+    "online-judge",
+    "competitive-programming",
+    "seccomp",
+    "job-object",
+    "security"
+  ],
+  "homepage": "https://jl.dxxj.de5.net/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dxxjudges/clijudge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dxxjudges/clijudge/issues"
+  },
+  "license": "MIT",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "README.md",
+    "LICENSE",
+    "prebuilds/"
+  ],
+  "os": [
+    "win32",
+    "linux",
+    "android"
+  ],
+  "engines": {
+    "node": ">=14"
+  }
+}

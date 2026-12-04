@@ -2,7 +2,7 @@
 
 轻量级命令行在线评测系统（Windows / Linux 双平台，支持 x64 与 ARM64，另支持 Android Termux）
 
-预编译二进制见 [Releases](https://github.com/dxxjudges/clijudge/releases)（`clijudge.exe` / `clijudge-linux.bin`，ARM64 版为 `clijudge-windows-arm64.exe` / `clijudge-linux-arm64.bin`，Termux 版为 `clijudge-android-arm64.bin`），或 `npm install -g clijudge`（Windows / Linux / Termux，安装后直接使用 `clijudge` 命令，自动按架构与平台选择二进制）。
+预编译二进制见 [Releases](https://github.com/dxxjudges/clijudge/releases)（`clijudge.exe` / `clijudge-linux.bin`，ARM64 版为 `clijudge-windows-arm64.exe` / `clijudge-linux-arm64.bin`，Termux 版为 `clijudge-android-arm64.bin`），或 `npm install -g clijudge`（Windows / Linux / Termux，安装后直接使用 `clijudge` 命令，自动按架构与平台选择二进制）。沙箱内核也可单独作为 Node 模块使用：`npm install dxx-judge-kernel`（详见 [npm/README.md](npm/README.md)）。
 
 ## 功能特性
 

@@ -100,6 +100,24 @@ jobs:
           name: npm-prebuild-windows
           path: clijudge.exe
 
+      - name: Build sandbox kernel
+        shell: bash
+        run: |
+          g++ -std=c++17 -O2 -Wall -static -I include -o dxx-judge-kernel.exe npm/kernel_main.cpp -lpsapi -luserenv -lole32
+          ls -l dxx-judge-kernel.exe
+
+      - name: Smoke test kernel
+        shell: bash
+        run: |
+          echo '{"exe":"C:\\Windows\\System32\\cmd.exe","args":["/c","echo hi"],"timeLimitMs":2000}' \
+            | ./dxx-judge-kernel.exe | grep -q '"ok":true'
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-kernel-windows
+          path: dxx-judge-kernel.exe
+
   build-linux:
     needs: check
     if: needs.check.outputs.is_release == 'true'
@@ -127,6 +145,21 @@ jobs:
           name: npm-prebuild-linux
           path: clijudge-linux.bin
 
+      - name: Build sandbox kernel
+        run: |
+          g++ -std=c++17 -O2 -Wall -I include -pthread -o dxx-judge-kernel-linux.bin npm/kernel_main.cpp
+
+      - name: Smoke test kernel
+        run: |
+          echo '{"exe":"/bin/echo","args":["hi"],"timeLimitMs":1000}' \
+            | ./dxx-judge-kernel-linux.bin | grep -q '"ok":true'
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-kernel-linux
+          path: dxx-judge-kernel-linux.bin
+
   build-linux-arm64:
     needs: check
     if: needs.check.outputs.is_release == 'true'
@@ -153,6 +186,21 @@ jobs:
         with:
           name: npm-prebuild-linux-arm64
           path: clijudge-linux-arm64.bin
+
+      - name: Build sandbox kernel
+        run: |
+          g++ -std=c++17 -O2 -Wall -I include -pthread -o dxx-judge-kernel-linux-arm64.bin npm/kernel_main.cpp
+
+      - name: Smoke test kernel
+        run: |
+          echo '{"exe":"/bin/echo","args":["hi"],"timeLimitMs":1000}' \
+            | ./dxx-judge-kernel-linux-arm64.bin | grep -q '"ok":true'
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-kernel-linux-arm64
+          path: dxx-judge-kernel-linux-arm64.bin
 
   build-windows-arm64:
     needs: check
@@ -201,6 +249,26 @@ jobs:
           name: npm-prebuild-windows-arm64
           path: clijudge-windows-arm64.exe
 
+      - name: Build sandbox kernel
+        shell: bash
+        run: |
+          LLVM_BIN="$GITHUB_WORKSPACE/llvm-mingw-20260922-ucrt-aarch64/bin"
+          "$LLVM_BIN/aarch64-w64-mingw32-clang++" -std=c++17 -O2 -Wall -static -I include \
+            -o dxx-judge-kernel-windows-arm64.exe npm/kernel_main.cpp -lpsapi -luserenv -lole32
+          "$LLVM_BIN/llvm-readobj" --file-headers dxx-judge-kernel-windows-arm64.exe | grep -i "Machine:.*AA64"
+
+      - name: Smoke test kernel
+        shell: bash
+        run: |
+          echo '{"exe":"C:\\Windows\\System32\\cmd.exe","args":["/c","echo hi"],"timeLimitMs":2000}' \
+            | ./dxx-judge-kernel-windows-arm64.exe | grep -q '"ok":true'
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-kernel-windows-arm64
+          path: dxx-judge-kernel-windows-arm64.exe
+
   build-android-arm64:
     needs: check
     if: needs.check.outputs.is_release == 'true'
@@ -225,6 +293,21 @@ jobs:
         with:
           name: npm-prebuild-android-arm64
           path: clijudge-android-arm64.bin
+
+      - name: Build sandbox kernel (Android NDK, bionic)
+        run: |
+          NDK="${ANDROID_NDK_ROOT:-$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1)}"
+          test -d "$NDK" || { echo "::error::Android NDK not found"; exit 1; }
+          LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$LLVM/aarch64-linux-android24-clang++" -std=c++17 -O2 -Wall -static-libstdc++ -I include -pthread \
+            -o dxx-judge-kernel-android-arm64.bin npm/kernel_main.cpp
+          "$LLVM/llvm-readobj" --file-headers dxx-judge-kernel-android-arm64.bin | grep -i "Machine:.*AArch64"
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-kernel-android-arm64
+          path: dxx-judge-kernel-android-arm64.bin
 
   publish:
     needs: [check, build-windows, build-linux, build-windows-arm64, build-linux-arm64, build-android-arm64]
@@ -272,6 +355,42 @@ jobs:
           chmod +x prebuilds/linux/clijudge-linux.bin prebuilds/linux-arm64/clijudge-linux-arm64.bin prebuilds/android-arm64/clijudge-android-arm64.bin
           ls -l prebuilds/windows prebuilds/linux prebuilds/windows-arm64 prebuilds/linux-arm64 prebuilds/android-arm64
 
+      - name: Download kernel Windows x64
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-kernel-windows
+          path: npm/prebuilds/windows
+
+      - name: Download kernel Linux x64
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-kernel-linux
+          path: npm/prebuilds/linux
+
+      - name: Download kernel Windows ARM64
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-kernel-windows-arm64
+          path: npm/prebuilds/windows-arm64
+
+      - name: Download kernel Linux ARM64
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-kernel-linux-arm64
+          path: npm/prebuilds/linux-arm64
+
+      - name: Download kernel Android ARM64
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-kernel-android-arm64
+          path: npm/prebuilds/android-arm64
+
+      - name: Arrange kernel prebuilds
+        run: |
+          chmod +x npm/prebuilds/linux/*.bin npm/prebuilds/linux-arm64/*.bin npm/prebuilds/android-arm64/*.bin
+          cp LICENSE npm/LICENSE
+          ls -lR npm/prebuilds
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -286,6 +405,19 @@ jobs:
           PKG_VERSION=$(node -p "require('./package.json').version")
           if npm view "clijudge@$PKG_VERSION" version >/dev/null 2>&1; then
             echo "::notice::clijudge@$PKG_VERSION already on npm - skipping publish"
+            exit 0
+          fi
+          npm publish --access public
+
+      - name: Publish sandbox kernel to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          cd npm
+          npm pkg set "version=$PKG_VERSION"
+          if npm view "dxx-judge-kernel@$PKG_VERSION" version >/dev/null 2>&1; then
+            echo "::notice::dxx-judge-kernel@$PKG_VERSION already on npm - skipping publish"
             exit 0
           fi
           npm publish --access public
