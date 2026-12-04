@@ -1,0 +1,58 @@
+name: Version Bump
+
+# 提交信息为 `build: patch|minor|major` 时，调用 npm version 升版并回写提交，
+# 然后手动触发 Build and Release（GITHUB_TOKEN 的 push 不会触发其他工作流）。
+on:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: version-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    if: startsWith(github.event.head_commit.message, 'build:')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Parse bump type
+        id: parse
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if [[ "$COMMIT_MSG" =~ ^build:[[:space:]]*(patch|minor|major)([[:space:]]|$) ]]; then
+            echo "bump=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::提交信息格式应为 'build: patch|minor|major'"
+            exit 1
+          fi
+
+      - name: Bump and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          npm version "${{ steps.parse.outputs.bump }}" --no-git-tag-version
+          (cd npm && npm version "${{ steps.parse.outputs.bump }}" --no-git-tag-version)
+          VERSION=$(node -p "require('./package.json').version")
+
+          git add package.json npm/package.json
+          git commit -m "build $VERSION"
+          git push origin HEAD:main
+
+          # 该 push 由 GITHUB_TOKEN 发起，不会触发工作流，改为显式派发
+          gh workflow run release.yml --ref main
+          echo "::notice::bumped to $VERSION and dispatched Build and Release"
