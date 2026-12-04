@@ -11,7 +11,8 @@
 //   2. JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE — Job 关闭则整棵进程树被系统秒杀
 //   3. 禁用 BREAKAWAY — 子进程无法脱离沙箱
 //   4. JOB_OBJECT_LIMIT_ACTIVE_PROCESS — 限制进程树最大进程数
-//   5. CreateRestrictedToken — LUA_TOKEN + WRITE_RESTRICTED（restricting SID 为用户 SID），
+//   5. CreateRestrictedToken — LUA_TOKEN + WRITE_RESTRICTED（restricting SID 为
+//      “用户 SID + 未禁用的组”，即只剥夺经 Administrators 等被禁用组的写权限），
 //      剥离 SeDebugPrivilege / SeImpersonatePrivilege / SeCreateGlobalPrivilege 等高危特权
 //   6. 内存限制 — Job Object process_memory_limit + 轮询双重保障
 //   7. CPU 时间限制 — Job Object per-job user time limit + 轮询
@@ -222,8 +223,35 @@ inline HANDLE createRestrictedTokenFrom(HANDLE hCurrentToken) {
         if (GetTokenInformation(hCurrentToken, TokenUser, userBuf.data(), userLen, &userLen))
             userSid = ((TOKEN_USER*)userBuf.data())->User.Sid;
     }
-    SID_AND_ATTRIBUTES restrictSid = { userSid, 0 };
-    DWORD restrictCount = userSid ? 1 : 0;
+    // 写访问额外用 restricting SID 复核。取“用户 SID + 所有未禁用的组”，
+    // 只把被禁用的组（如 Administrators）排除在写权限之外；若 restricting
+    // 列表只放用户 SID，CPython / .NET 运行时会因初始化阶段的对象创建
+    // 被拒而启动失败（0xC0000142）。
+    std::vector<SID_AND_ATTRIBUTES> restrictList;
+    std::vector<unsigned char> groupBuf;
+    if (userSid) {
+        SID_AND_ATTRIBUTES sa = { userSid, 0 };
+        restrictList.push_back(sa);
+    }
+    DWORD glen = 0;
+    GetTokenInformation(hCurrentToken, TokenGroups, NULL, 0, &glen);
+    if (glen) {
+        groupBuf.resize(glen);
+        if (GetTokenInformation(hCurrentToken, TokenGroups, groupBuf.data(), glen, &glen)) {
+            TOKEN_GROUPS* tg = (TOKEN_GROUPS*)groupBuf.data();
+            for (DWORD i = 0; i < tg->GroupCount; ++i) {
+                if (!(tg->Groups[i].Attributes & (SE_GROUP_ENABLED | SE_GROUP_LOGON_ID))) continue;
+                bool denied = false;
+                for (const auto& d : groupsToDisable) {
+                    if (EqualSid(d.Sid, tg->Groups[i].Sid)) { denied = true; break; }
+                }
+                if (denied) continue;
+                SID_AND_ATTRIBUTES sa = { tg->Groups[i].Sid, 0 };
+                restrictList.push_back(sa);
+            }
+        }
+    }
+    DWORD restrictCount = (DWORD)restrictList.size();
 
     DWORD flags = LUA_TOKEN;
     if (restrictCount) flags |= WRITE_RESTRICTED;
@@ -233,7 +261,7 @@ inline HANDLE createRestrictedTokenFrom(HANDLE hCurrentToken) {
         hCurrentToken, flags,
         (DWORD)groupsToDisable.size(), groupsToDisable.empty() ? NULL : groupsToDisable.data(),
         (DWORD)privsToDelete.size(), privsToDelete.data(),
-        restrictCount, restrictCount ? &restrictSid : NULL,
+        restrictCount, restrictCount ? restrictList.data() : NULL,
         &hRestricted
     );
     for (int i = 0; i < 4; i++)
