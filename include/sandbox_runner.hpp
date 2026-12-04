@@ -11,7 +11,8 @@
 //   2. JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE — Job 关闭则整棵进程树被系统秒杀
 //   3. 禁用 BREAKAWAY — 子进程无法脱离沙箱
 //   4. JOB_OBJECT_LIMIT_ACTIVE_PROCESS — 限制进程树最大进程数
-//   5. CreateRestrictedToken — 剥离 SeDebugPrivilege / SeImpersonatePrivilege 等高危特权
+//   5. CreateRestrictedToken — LUA_TOKEN + WRITE_RESTRICTED（restricting SID 为用户 SID），
+//      剥离 SeDebugPrivilege / SeImpersonatePrivilege / SeCreateGlobalPrivilege 等高危特权
 //   6. 内存限制 — Job Object process_memory_limit + 轮询双重保障
 //   7. CPU 时间限制 — Job Object per-job user time limit + 轮询
 //   8. 低完整性级别 — 禁止向高完整性对象写入
@@ -164,6 +165,12 @@ inline HANDLE openSelfTokenFull() {
 }
 
 // ── 从指定基令牌创建受限令牌: 禁用特权组 + 剥离高危特权 ────
+// 令牌同时打上 LUA_TOKEN 与 WRITE_RESTRICTED:
+//   LUA_TOKEN        — 以受限用户（LUA）语义运行，提权启动时管理员组同样被过滤
+//   WRITE_RESTRICTED — 写访问额外用 restricting SID 复核；restricting SID 取
+//                      当前用户 SID，使通过 Administrators 等组获得的写权限失效，
+//                      但工作目录/临时文件（DACL 直接授予用户）仍可写，
+//                      不影响编译器产物与 stdout/stderr 重定向落盘
 inline HANDLE createRestrictedTokenFrom(HANDLE hCurrentToken) {
     if (!hCurrentToken) return NULL;
 
@@ -176,6 +183,7 @@ inline HANDLE createRestrictedTokenFrom(HANDLE hCurrentToken) {
         SE_SHUTDOWN_NAME, SE_SYSTEM_ENVIRONMENT_NAME, SE_UNDOCK_NAME,
         SE_PROF_SINGLE_PROCESS_NAME, SE_INCREASE_QUOTA_NAME,
         SE_INC_BASE_PRIORITY_NAME, SE_CREATE_SYMBOLIC_LINK_NAME,
+        SE_CREATE_GLOBAL_NAME,
     };
     for (const char* name : privNames) {
         LUID luid;
@@ -203,12 +211,29 @@ inline HANDLE createRestrictedTokenFrom(HANDLE hCurrentToken) {
             groupsToDisable.push_back({ groupSids[i], 0 });
     }
 
+    // 取当前用户 SID 作为唯一 restricting SID（失败则退回仅 LUA_TOKEN，
+    // 避免空 restricting 列表把一切写访问都拒掉）
+    PSID userSid = NULL;
+    std::vector<unsigned char> userBuf;
+    DWORD userLen = 0;
+    GetTokenInformation(hCurrentToken, TokenUser, NULL, 0, &userLen);
+    if (userLen) {
+        userBuf.resize(userLen);
+        if (GetTokenInformation(hCurrentToken, TokenUser, userBuf.data(), userLen, &userLen))
+            userSid = ((TOKEN_USER*)userBuf.data())->User.Sid;
+    }
+    SID_AND_ATTRIBUTES restrictSid = { userSid, 0 };
+    DWORD restrictCount = userSid ? 1 : 0;
+
+    DWORD flags = LUA_TOKEN;
+    if (restrictCount) flags |= WRITE_RESTRICTED;
+
     HANDLE hRestricted = NULL;
     BOOL ok = CreateRestrictedToken(
-        hCurrentToken, 0,
+        hCurrentToken, flags,
         (DWORD)groupsToDisable.size(), groupsToDisable.empty() ? NULL : groupsToDisable.data(),
         (DWORD)privsToDelete.size(), privsToDelete.data(),
-        0, NULL,
+        restrictCount, restrictCount ? &restrictSid : NULL,
         &hRestricted
     );
     for (int i = 0; i < 4; i++)
