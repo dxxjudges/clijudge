@@ -14,9 +14,25 @@
 //   5. CreateRestrictedToken — LUA_TOKEN + WRITE_RESTRICTED（restricting SID 为
 //      “用户 SID + 未禁用的组”，即只剥夺经 Administrators 等被禁用组的写权限），
 //      剥离 SeDebugPrivilege / SeImpersonatePrivilege / SeCreateGlobalPrivilege 等高危特权
-//   6. 内存限制 — Job Object process_memory_limit + 轮询双重保障
+//   6. 内存限制 — Job Object process_memory_limit + 轮询双重保障；
+//      峰值优先取 PeakJobMemoryUsed（整棵 Job 树），老系统回退
+//      PeakProcessMemoryUsed / GetProcessMemoryInfo 并在 meta 标注口径
 //   7. CPU 时间限制 — Job Object per-job user time limit + 轮询
-//   8. 低完整性级别 — 禁止向高完整性对象写入
+//   8. 低完整性级别 — 禁止向高完整性对象写入；重标只作用于 workingDir，
+//      结果目录（stdout/stderr/meta）通过已打开句柄继承，不改标签
+//
+// Linux 安全特性:
+//   1. 命名空间阶梯: full(user/mnt/pid/net/ipc/uts) → user+mnt → 普通 fork
+//   2. 只读根 + 可写绑定 (workingDir / TMPDIR)，挂载链逐项校验
+//   3. untrusted fail-closed: 未拿到达标隔离（level<2 或只读根未生效）时
+//      直接写 SANDBOX_ERROR 拒跑；受限环境用 CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1
+//      显式降级，meta.sandbox 仍标注实际 level/ro_root/mem_scope/proc_scope
+//   4. cgroup v2 限额: 整棵树 memory.max/memory.peak + pids.max 兜底；
+//      未委派/不可用时自动退化为主进程 VmHWM 口径（meta 标注 process）
+//   5. seccomp: 恒定拦截 setpgid/setsid（防脱离进程组），mount/namespace/
+//      ptrace/fsopen/keyctl/open_by_handle_at 等敌意调用 → SIGSYS（SECCOMP）
+//   6. 进程数: maxProcesses==1 时 seccomp 拒绝创建进程；其余按进程组轮询
+//   7. 126/127 统一视为沙箱安装失败 → SANDBOX_ERROR（与 Windows 侧一致）
 //
 // 编译: g++ -O2 -static -o clijudge src/main.cpp -lpsapi -luserenv (仅 Windows 需链接库)
 // 用法: 通过 main.cpp 调用 sandbox_run() 函数
@@ -32,12 +48,20 @@ namespace clijudge {
 // 平台各自实现：保证 meta 路径可用（恶意预置同名目录时删除占位）
 inline void ensureMetaPath(const char* path);
 
+// 平台各自实现：同目录临时文件原子替换（避免半截 JSON 被上层读到）
+inline bool replaceFileAtomic(const char* tmp, const char* dst);
+
 // 写入评测元数据 JSON（公共实现，双平台共用）
-// signal 字段做 JSON 转义，防止引号/反斜杠破坏元数据
+// signal 字段做 JSON 转义，防止引号/反斜杠破坏元数据。
+// extraFields 为可选附加片段（以逗号开头，如 ",\"sandbox\":{...}"），
+// 上层按需读取，旧版本忽略未知字段。
+// 先写 <path>.tmp 再原子替换：进程被杀/磁盘写失败时不会留下半截 JSON。
 inline void writeMeta(const char* path, int exitCode, unsigned long timeMs,
-                      unsigned long long memKB, const char* signal) {
+                      unsigned long long memKB, const char* signal,
+                      const char* extraFields = nullptr) {
     ensureMetaPath(path);
-    FILE* f = fopen(path, "w");
+    std::string tmp = std::string(path) + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return;
     std::string sig(signal ? signal : "");
     std::string esc;
@@ -45,9 +69,12 @@ inline void writeMeta(const char* path, int exitCode, unsigned long timeMs,
         if (c == '"' || c == '\\') esc += '\\';
         esc += c;
     }
-    fprintf(f, "{\"exit_code\":%d,\"time_used\":%lu,\"memory_used\":%llu,\"signal\":\"%s\"}",
-            exitCode, timeMs, memKB, esc.c_str());
+    fprintf(f, "{\"exit_code\":%d,\"time_used\":%lu,\"memory_used\":%llu,\"signal\":\"%s\"%s}",
+            exitCode, timeMs, memKB, esc.c_str(),
+            (extraFields && extraFields[0]) ? extraFields : "");
+    fflush(f);
     fclose(f);
+    replaceFileAtomic(tmp.c_str(), path);
 }
 
 } // namespace clijudge
@@ -329,6 +356,17 @@ inline std::wstring utf8ToWide(const char* s) {
     return ws;
 }
 
+// ── 原子替换 meta 文件（UTF-8 路径走 W 系 API）───────────────
+inline bool replaceFileAtomic(const char* tmp, const char* dst) {
+    std::wstring wtmp = utf8ToWide(tmp);
+    std::wstring wdst = utf8ToWide(dst);
+    if (MoveFileExW(wtmp.c_str(), wdst.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    DeleteFileW(wtmp.c_str());
+    return false;
+}
+
 inline std::wstring dirNameW(const std::wstring& p) {
     size_t pos = p.find_last_of(L"\\/");
     if (pos == std::wstring::npos) return L"";
@@ -341,11 +379,20 @@ inline std::wstring baseNameW(const std::wstring& p) {
     return pos == std::wstring::npos ? p : p.substr(pos + 1);
 }
 
+// ── 目录遍历上限 ──────────────────────────────────────────
+// 选手可在工作目录内构造超深/超宽目录树，让递归遍历耗尽栈或拖死判题；
+// 所有递归遍历统一受深度与条目数约束。超限时：
+//   - 快照/清理/打标签：直接停止（保留剩余部分，不影响判题结论）
+//   - 输出超限核验：保守返回"超限"（无法完整核验 → fail-closed 判 OLE）
+constexpr int kSbxScanMaxDepth = 64;
+constexpr size_t kSbxScanMaxEntries = 200000;
+
 // ── 写元数据 JSON 到文件 ──────────────────────────────────
 // 递归删除目录树（用于清理被恶意创建的目录型 _meta.json）
 // 遇到 junction/符号链接只删链接本身, 绝不跟随 — 选手可在可写 cwd 里预置
 // _meta.json junction 指向任意目录, 跟随会把目标目录树删空。
-inline void deleteTreeW(const wchar_t* root) {
+inline void deleteTreeWRec(const wchar_t* root, int depth) {
+    if (depth > kSbxScanMaxDepth) return;
     std::wstring pat = std::wstring(root) + L"\\*";
     WIN32_FIND_DATAW fd;
     HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
@@ -359,7 +406,7 @@ inline void deleteTreeW(const wchar_t* root) {
                 continue;
             }
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-                deleteTreeW(sub.c_str());
+                deleteTreeWRec(sub.c_str(), depth + 1);
             else
                 DeleteFileW(sub.c_str());
         } while (FindNextFileW(hFind, &fd));
@@ -367,6 +414,8 @@ inline void deleteTreeW(const wchar_t* root) {
     }
     RemoveDirectoryW(root);
 }
+
+inline void deleteTreeW(const wchar_t* root) { deleteTreeWRec(root, 0); }
 
 // 写入元数据前确保 metaFile 不是目录。
 // 恶意提交可在 workDir 内预创建名为 _meta.json 的目录，导致 fopen("w") 失败、
@@ -415,7 +464,8 @@ inline void setLowLabelOnPath(const wchar_t* path, DWORD inh) {
     LocalFree(lowSid);
 }
 
-inline void setLowLabelRecursive(const wchar_t* root) {
+inline void setLowLabelRecursiveRec(const wchar_t* root, int depth) {
+    if (depth > kSbxScanMaxDepth) return;
     setLowLabelOnPath(root, CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE);
     std::wstring pat = std::wstring(root) + L"\\*";
     WIN32_FIND_DATAW fd;
@@ -426,13 +476,15 @@ inline void setLowLabelRecursive(const wchar_t* root) {
             std::wstring sub = std::wstring(root) + L"\\" + fd.cFileName;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; // 不跟随链接
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-                setLowLabelRecursive(sub.c_str());
+                setLowLabelRecursiveRec(sub.c_str(), depth + 1);
             else
                 setLowLabelOnPath(sub.c_str(), 0);
         } while (FindNextFileW(hFind, &fd));
         FindClose(hFind);
     }
 }
+
+inline void setLowLabelRecursive(const wchar_t* root) { setLowLabelRecursiveRec(root, 0); }
 
 // ── 创建 Job Object 并设置安全限制 ─────────────────────────
 // cpuLimitMs: 累计 CPU 时间硬限 (0 = 不限)。启用 JOB_OBJECT_LIMIT_JOB_TIME 后
@@ -445,11 +497,14 @@ inline HANDLE createJob(DWORD timeLimitMs, SIZE_T memLimitBytes, DWORD maxProcs,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
     jeli.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
         JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     // 绝对不设置 JOB_OBJECT_LIMIT_BREAKAWAY_OK / SILENT_BREAKAWAY_OK
 
-    jeli.BasicLimitInformation.ActiveProcessLimit = maxProcs;
+    // maxProcs == 0 表示不限（不设置 ACTIVE_PROCESS，避免旧系统把 0 当作 1）
+    if (maxProcs > 0) {
+        jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        jeli.BasicLimitInformation.ActiveProcessLimit = maxProcs;
+    }
 
     if (cpuLimitMs > 0) {
         jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
@@ -471,12 +526,18 @@ inline HANDLE createJob(DWORD timeLimitMs, SIZE_T memLimitBytes, DWORD maxProcs,
 }
 
 // ── 查询 Job 峰值内存 (KB) ─────────────────────────────────
-inline SIZE_T getJobPeakMemKB(HANDLE hJob) {
+// 用 PeakJobMemoryUsed 覆盖整棵进程树（PeakProcessMemoryUsed 只统计主进程）。
+// 极旧系统该字段为 0 时回退到主进程峰值，并由 usedFallback 标注口径。
+inline SIZE_T getJobPeakMemKB(HANDLE hJob, bool* usedFallback = nullptr) {
+    if (usedFallback) *usedFallback = false;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = {};
     DWORD retLen = 0;
-    if (QueryInformationJobObject(hJob, JobObjectExtendedLimitInformation, &info, sizeof(info), &retLen))
-        return info.PeakProcessMemoryUsed / 1024;
-    return 0;
+    if (!QueryInformationJobObject(hJob, JobObjectExtendedLimitInformation, &info, sizeof(info), &retLen))
+        return 0;
+    if (info.PeakJobMemoryUsed > 0)
+        return info.PeakJobMemoryUsed / 1024;
+    if (usedFallback) *usedFallback = true;
+    return info.PeakProcessMemoryUsed / 1024;
 }
 
 // ── 沙箱运行结果结构 ──────────────────────────────────────
@@ -520,18 +581,20 @@ struct FileSnap {
     ULONGLONG mtime;
     ULONGLONG size;
 };
-inline void snapshotTreeW(const std::wstring& root, std::map<std::wstring, FileSnap>& out) {
-    if (root.empty()) return;
+inline void snapshotTreeWRec(const std::wstring& root, std::map<std::wstring, FileSnap>& out,
+                             int depth, size_t& entries) {
+    if (root.empty() || depth > kSbxScanMaxDepth) return;
     std::wstring pat = root + L"\\*";
     WIN32_FIND_DATAW fd;
     HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) return;
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (++entries > kSbxScanMaxEntries) break;
         std::wstring sub = root + L"\\" + fd.cFileName;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; // 不跟随链接
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            snapshotTreeW(sub, out);
+            snapshotTreeWRec(sub, out, depth + 1, entries);
         } else {
             ULARGE_INTEGER mt, sz;
             mt.LowPart = fd.ftLastWriteTime.dwLowDateTime;
@@ -543,10 +606,17 @@ inline void snapshotTreeW(const std::wstring& root, std::map<std::wstring, FileS
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
 }
+
+inline void snapshotTreeW(const std::wstring& root, std::map<std::wstring, FileSnap>& out) {
+    size_t entries = 0;
+    snapshotTreeWRec(root, out, 0, entries);
+}
 // 存在于基线且 mtime+size 均未变 → 保留件不计; 新写/改写件超过 limit → 超限
-inline bool treeLimitExceededW(const std::wstring& root, size_t limit,
-                               const std::map<std::wstring, FileSnap>& base) {
+inline bool treeLimitExceededWRec(const std::wstring& root, size_t limit,
+                                  const std::map<std::wstring, FileSnap>& base,
+                                  int depth, size_t& entries) {
     if (root.empty() || limit == 0) return false;
+    if (depth > kSbxScanMaxDepth) return true; // 无法完整核验 → 保守判超限
     std::wstring pat = root + L"\\*";
     WIN32_FIND_DATAW fd;
     HANDLE hFind = FindFirstFileW(pat.c_str(), &fd);
@@ -554,10 +624,11 @@ inline bool treeLimitExceededW(const std::wstring& root, size_t limit,
     bool exceeded = false;
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (++entries > kSbxScanMaxEntries) { exceeded = true; break; }
         std::wstring sub = root + L"\\" + fd.cFileName;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (treeLimitExceededW(sub, limit, base)) { exceeded = true; break; }
+            if (treeLimitExceededWRec(sub, limit, base, depth + 1, entries)) { exceeded = true; break; }
         } else {
             ULARGE_INTEGER mt, sz;
             mt.LowPart = fd.ftLastWriteTime.dwLowDateTime;
@@ -572,6 +643,12 @@ inline bool treeLimitExceededW(const std::wstring& root, size_t limit,
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
     return exceeded;
+}
+
+inline bool treeLimitExceededW(const std::wstring& root, size_t limit,
+                               const std::map<std::wstring, FileSnap>& base) {
+    size_t entries = 0;
+    return treeLimitExceededWRec(root, limit, base, 0, entries);
 }
 
 // ── 主运行函数 ─────────────────────────────────────────────
@@ -621,10 +698,12 @@ inline SandboxResult sandbox_run(
         cmdShellTail = (base == "cmd.exe") && !args.empty() && args[0] == "/c";
     }
     if (cmdShellTail) {
+        // cmd /c 的尾部由 cmd 解析：每个参数也按独立 token 转义，
+        // 避免含空格/引号的参数被 cmd 拆分或改变命令结构。
         cmdLine += " /c \"";
         for (size_t i = 1; i < args.size(); i++) {
             if (i > 1) cmdLine += " ";
-            cmdLine += args[i];
+            cmdLine += quoteCmdArg(args[i].c_str());
         }
         cmdLine += "\"";
     } else {
@@ -633,8 +712,8 @@ inline SandboxResult sandbox_run(
             cmdLine += quoteCmdArg(arg.c_str());
         }
     }
-    std::vector<char> cmdBuf(cmdLine.begin(), cmdLine.end());
-    cmdBuf.push_back('\0');
+    // 命令行与工作目录走 W 系 API（支持非 ANSI 字符路径）
+    std::wstring cmdBuf = utf8ToWide(cmdLine.c_str());
 
     SIZE_T memLimitBytes = memLimitMB * 1024 * 1024;
 
@@ -659,7 +738,7 @@ inline SandboxResult sandbox_run(
     HANDLE hRestricted = trusted ? NULL : createRestrictedToken();
 
     // 3. CREATE_SUSPENDED 创建子进程 (继承 stdio 句柄)
-    STARTUPINFOA si = {};
+    STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
@@ -681,7 +760,8 @@ inline SandboxResult sandbox_run(
     // E2: 指定的 stdio 路径打不开 (磁盘满/权限/路径被预置占位) 时禁止带残缺句柄
     // 起进程 — 子进程 stdout 落空会让评测结果不可信, 直接 fail-closed。
     bool stdioFailed = false;
-    const char* workingDirPtr = NULL;
+    std::wstring workingDirW;
+    const wchar_t* workingDirPtr = NULL;
     HANDLE hIn = NULL, hOut = NULL, hErr = NULL;
     HANDLE opened[3] = { NULL, NULL, NULL };
     bool providedInherit[3] = { false, false, false };
@@ -692,16 +772,19 @@ inline SandboxResult sandbox_run(
         saIo.nLength = sizeof(saIo);
         saIo.bInheritHandle = TRUE;
         if (io->hStdin) { hIn = io->hStdin; providedInherit[0] = true; SetHandleInformation(hIn, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); }
-        else if (!io->stdinPath.empty()) { hIn = opened[0] = CreateFileA(io->stdinPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &saIo, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL); if (hIn == INVALID_HANDLE_VALUE) hIn = NULL, opened[0] = NULL, stdioFailed = true; }
+        else if (!io->stdinPath.empty()) { hIn = opened[0] = CreateFileW(utf8ToWide(io->stdinPath.c_str()).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &saIo, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL); if (hIn == INVALID_HANDLE_VALUE) hIn = NULL, opened[0] = NULL, stdioFailed = true; }
         if (io->hStdout) { hOut = io->hStdout; providedInherit[1] = true; SetHandleInformation(hOut, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); }
-        else if (!io->stdoutPath.empty()) { hOut = opened[1] = CreateFileA(io->stdoutPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &saIo, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); if (hOut == INVALID_HANDLE_VALUE) hOut = NULL, opened[1] = NULL, stdioFailed = true; }
+        else if (!io->stdoutPath.empty()) { hOut = opened[1] = CreateFileW(utf8ToWide(io->stdoutPath.c_str()).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &saIo, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); if (hOut == INVALID_HANDLE_VALUE) hOut = NULL, opened[1] = NULL, stdioFailed = true; }
         if (io->hStderr) { hErr = io->hStderr; providedInherit[2] = true; SetHandleInformation(hErr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT); }
-        else if (!io->stderrPath.empty()) { hErr = opened[2] = CreateFileA(io->stderrPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &saIo, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); if (hErr == INVALID_HANDLE_VALUE) hErr = NULL, opened[2] = NULL, stdioFailed = true; }
+        else if (!io->stderrPath.empty()) { hErr = opened[2] = CreateFileW(utf8ToWide(io->stderrPath.c_str()).c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &saIo, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); if (hErr == INVALID_HANDLE_VALUE) hErr = NULL, opened[2] = NULL, stdioFailed = true; }
         si.hStdInput = hIn;
         si.hStdOutput = hOut;
         si.hStdError = hErr;
     }
-    if (!workingDir.empty()) workingDirPtr = workingDir.c_str();
+    if (!workingDir.empty()) {
+        workingDirW = utf8ToWide(workingDir.c_str());
+        workingDirPtr = workingDirW.c_str();
+    }
 
     // 低完整性级别设置
     bool lowIl = true;
@@ -728,9 +811,9 @@ inline SandboxResult sandbox_run(
     if (stdioFailed) {
         ok = FALSE;
     } else if (hRestricted) {
-        ok = CreateProcessAsUserA(hRestricted, NULL, cmdBuf.data(), &sa, &sa, TRUE, flags, lpEnv, workingDirPtr, &si, &pi);
+        ok = CreateProcessAsUserW(hRestricted, NULL, cmdBuf.data(), &sa, &sa, TRUE, flags, lpEnv, workingDirPtr, &si, &pi);
     } else if (trusted) {
-        ok = CreateProcessA(NULL, cmdBuf.data(), &sa, &sa, TRUE, flags, lpEnv, workingDirPtr, &si, &pi);
+        ok = CreateProcessW(NULL, cmdBuf.data(), &sa, &sa, TRUE, flags, lpEnv, workingDirPtr, &si, &pi);
     }
 
     // spawn 窗口结束：关闭本进程打开的句柄、恢复调用方句柄继承属性、释放锁
@@ -751,16 +834,17 @@ inline SandboxResult sandbox_run(
         return result;
     }
 
-    // 3b. Low-IL 路径把 workDir 完整性标签递归降为 LOW
+    // 3b. Low-IL 路径把工作目录完整性标签递归降为 LOW
+    // 只作用于 workingDir：结果目录（stdout/stderr/meta）由父进程预先打开句柄，
+    // 子进程通过继承句柄写入，不需要也不应改动其完整性标签。
     bool noRelabel = false;
     {
         const char* env = getenv("CLIJUDGE_NO_RELABEL");
         if (!env) env = getenv("WINOJ_NO_RELABEL");
         if (env && env[0] == '1') noRelabel = true;
     }
-    if (lowIl && !noRelabel) {
-        std::wstring workDirW = dirNameW(utf8ToWide(metaFile));
-        setLowLabelRecursive(workDirW.c_str());
+    if (lowIl && !noRelabel && !workingDir.empty()) {
+        setLowLabelRecursive(utf8ToWide(workingDir.c_str()).c_str());
     }
 
     // 4. 绑定到 Job Object (进程仍挂起)
@@ -785,7 +869,7 @@ inline SandboxResult sandbox_run(
     // 5. 唤醒主线程 — 进程开始执行
     ResumeThread(pi.hThread);
 
-    // 6. 轮询等待: 每 50ms 检查内存和时间
+    // 6. 轮询等待: 每 10ms 检查内存和时间（与 Linux 侧粒度一致）
     DWORD startTime = GetTickCount();
     SIZE_T peakMemKB = 0;
     SIZE_T memLimitKB = memLimitBytes / 1024;
@@ -793,7 +877,7 @@ inline SandboxResult sandbox_run(
     int pollTick = 0;
 
     while (true) {
-        DWORD waitResult = WaitForSingleObject(pi.hProcess, 50);
+        DWORD waitResult = WaitForSingleObject(pi.hProcess, 10);
         if (waitResult == WAIT_OBJECT_0) break; // 进程已退出
 
         peakMemKB = getJobPeakMemKB(hJob);
@@ -807,7 +891,7 @@ inline SandboxResult sandbox_run(
             break;
         }
         // stdout 文件大小超限（Windows 无 RLIMIT_FSIZE，轮询实现）
-        if (outputLimitBytes > 0 && io && !io->stdoutPath.empty() && (++pollTick % 4 == 0)) {
+        if (outputLimitBytes > 0 && io && !io->stdoutPath.empty() && (++pollTick % 20 == 0)) {
             HANDLE hF = CreateFileA(io->stdoutPath.c_str(), GENERIC_READ,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -821,8 +905,8 @@ inline SandboxResult sandbox_run(
                 CloseHandle(hF);
             }
         }
-        // E1: 工作目录内新写/改写文件单文件超限（每 4 拍 ≈ 200ms 查一次）
-        if (trackFiles && (++treeTick % 4 == 0) &&
+        // E1: 工作目录内新写/改写文件单文件超限（每 20 拍 ≈ 200ms 查一次）
+        if (trackFiles && (++treeTick % 20 == 0) &&
             treeLimitExceededW(trackDirW, outputLimitBytes, fileSnap)) {
             outLimited = true;
             break;
@@ -838,11 +922,15 @@ inline SandboxResult sandbox_run(
     }
 
     // 获取最终峰值内存和退出码
-    peakMemKB = getJobPeakMemKB(hJob);
+    // PeakJobMemoryUsed 覆盖整棵进程树；极旧系统回退主进程峰值并标注口径
+    bool peakFallback = false;
+    peakMemKB = getJobPeakMemKB(hJob, &peakFallback);
     if (peakMemKB == 0) {
         PROCESS_MEMORY_COUNTERS pmc;
-        if (GetProcessMemoryInfo(pi.hProcess, &pmc, sizeof(pmc)))
+        if (GetProcessMemoryInfo(pi.hProcess, &pmc, sizeof(pmc))) {
             peakMemKB = pmc.PeakWorkingSetSize / 1024;
+            peakFallback = true;
+        }
     }
 
     // 进程自行退出但峰值内存已超限 (Job 内存限制只阻止分配, 不会杀进程) → 补判 MLE
@@ -852,7 +940,7 @@ inline SandboxResult sandbox_run(
     // 进程自行退出但输出文件超限 → 补判
     if (!oom && !timeout && !outLimited && outputLimitBytes > 0 && io && !io->stdoutPath.empty()) {
         WIN32_FILE_ATTRIBUTE_DATA fad;
-        if (GetFileAttributesExA(io->stdoutPath.c_str(), GetFileExInfoStandard, &fad) &&
+        if (GetFileAttributesExW(utf8ToWide(io->stdoutPath.c_str()).c_str(), GetFileExInfoStandard, &fad) &&
             (size_t)(((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) > outputLimitBytes)
             outLimited = true;
     }
@@ -876,13 +964,21 @@ inline SandboxResult sandbox_run(
             timeout = true;
     }
 
+    // 126/127 为沙箱保留退出码（子进程初始化/exec 失败），统一判 SANDBOX_ERROR
+    bool sandboxError = (!oom && !timeout && !outLimited &&
+                         (exitCode == 126 || exitCode == 127));
+
     const char* signal = "null";
-    if (oom) signal = "MEMORY_LIMIT";
+    if (sandboxError) signal = "SANDBOX_ERROR";
+    else if (oom) signal = "MEMORY_LIMIT";
     else if (timeout) signal = "SIGKILL";
     else if (outLimited) signal = "OUTPUT_LIMIT";
 
-    // 7. 写元数据
-    writeMeta(metaFile, (int)exitCode, timeUsed, peakMemKB, signal);
+    // 7. 写元数据（附沙箱口径，便于上层知情）
+    std::string extra = ",\"sandbox\":{\"level\":0,\"ro_root\":false,\"mem_scope\":\"";
+    extra += peakFallback ? "process" : "job";
+    extra += "\",\"proc_scope\":\"job\"}";
+    writeMeta(metaFile, (int)exitCode, timeUsed, peakMemKB, signal, extra.c_str());
 
     // 8. 清理
     CloseHandle(pi.hThread);
@@ -894,7 +990,7 @@ inline SandboxResult sandbox_run(
     result.timeUsedMs = timeUsed;
     result.memoryUsedKB = peakMemKB;
     result.signal = signal;
-    result.success = true;
+    result.success = !sandboxError;
     return result;
 }
 
@@ -907,6 +1003,8 @@ inline SandboxResult sandbox_run(
 #include <signal.h>
 #include <errno.h>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <sched.h>
@@ -921,6 +1019,7 @@ inline SandboxResult sandbox_run(
 #include <chrono>
 #include <string>
 #include <vector>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -977,10 +1076,26 @@ inline std::string resolveInPath(const std::string& exe) {
 extern "C" char** environ;
 
 // ── 确保 meta 路径可用（平台分支实现，公共 writeMeta 调用）────
+// 用 lstat 而非 is_directory：后者会跟随符号链接。选手可在 cwd 预置
+// _meta.json -> /some/dir 的链接，跟随会误删目标目录 / 让写元数据落到别处。
 inline void ensureMetaPath(const char* path) {
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec))
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISLNK(st.st_mode)) {
+        unlink(path); // 只删链接本身
+        return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        std::error_code ec;
         std::filesystem::remove_all(path, ec);
+    }
+}
+
+// ── 原子替换 meta 文件 ────────────────────────────────────
+inline bool replaceFileAtomic(const char* tmp, const char* dst) {
+    if (rename(tmp, dst) == 0) return true;
+    unlink(tmp);
+    return false;
 }
 
 // ── 读取 /proc/<pid>/status 的 VmHWM（峰值 RSS, kB）─────────
@@ -1061,6 +1176,132 @@ inline size_t countPgidProcs(pid_t pgid) {
     return n;
 }
 
+// 诊断日志前置声明（定义在后文）
+inline void sbxDebugLog(const char* site, int err, int level);
+
+// ── cgroup v2 限额（整棵进程树的聚合口径）────────────────────
+// 说明:
+//   - memory.max 设为 2×限制 (与 RLIMIT_AS 兜底一致): 不在 1× 处直接杀进程,
+//     而是让峰值越界后被轮询/回收时读到 → 判 MLE; 2× 由 cgroup OOM 兜底。//   - memory.peak 为整树峰值 (kernel ≥ 5.19); 老内核则轮询 memory.current。
+//   - pids.max 只作 fork 炸弹兜底 (留 64× 余量, 线程也会计入 pids);
+//     精确的"进程数"仍由父进程轮询进程组计数判定, 避免误杀多线程运行时。
+//   - 拿不到 cgroup (未挂载/未委派/内核不支持) 时 meta 标注 mem_scope=process。
+#ifndef CGROUP2_SUPER_MAGIC
+#define CGROUP2_SUPER_MAGIC 0x63677270
+#endif
+
+struct CgroupLimits {
+    std::string dir;
+    bool mem = false;
+    bool pids = false;
+};
+
+inline bool cgroupV2Mounted() {
+    struct statfs sf;
+    if (statfs("/sys/fs/cgroup", &sf) != 0) return false;
+    return (unsigned long)sf.f_type == (unsigned long)CGROUP2_SUPER_MAGIC;
+}
+
+// 当前进程所在的 cgroup 目录（/proc/self/cgroup 的 "0::<path>"）
+inline std::string selfCgroupDir() {
+    FILE* f = fopen("/proc/self/cgroup", "r");
+    if (!f) return "";
+    char line[512];
+    std::string path;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "0::", 3) == 0) {
+            size_t n = strlen(line);
+            while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+            path = line + 3;
+            break;
+        }
+    }
+    fclose(f);
+    if (path.empty()) return "";
+    std::string root = "/sys/fs/cgroup";
+    if (path == "/") return root;
+    return root + (path[0] == '/' ? path : ("/" + path));
+}
+
+// 返回 0 成功, -1 失败（用于 cgroup 接口文件写入）
+inline int writeCgroupFile(const std::string& path, const std::string& v) {
+    int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, v.data(), v.size());
+    close(fd);
+    return n == (ssize_t)v.size() ? 0 : -1;
+}
+
+inline size_t readCgroupKB(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return (size_t)(strtoull(buf, nullptr, 10) / 1024);
+}
+
+inline CgroupLimits setupCgroup(size_t memBytes, unsigned int maxProcs) {
+    CgroupLimits c;
+    if (!cgroupV2Mounted()) return c;
+
+    static unsigned long seq = 0;
+    auto tryMake = [](const std::string& parent, const std::string& name, std::string& out) -> bool {
+        // 已启用时重复写无副作用; 有进程的内部节点会 EBUSY → 本层不可用
+        writeCgroupFile(parent + "/cgroup.subtree_control", "+memory +pids");
+        std::string dir = parent + "/" + name;
+        if (mkdir(dir.c_str(), 0755) != 0) return false;
+        out = dir;
+        return true;
+    };
+
+    const std::string root = "/sys/fs/cgroup";
+    std::string name = "clijudge-" + std::to_string((long)getpid()) + "-" +
+                       std::to_string(seq++);
+    std::string dir;
+    std::string self = selfCgroupDir();
+    if ((self.empty() || !tryMake(self, name, dir)) && !tryMake(root, name, dir))
+        return c;
+
+    c.dir = dir;
+    if (memBytes > 0 &&
+        writeCgroupFile(dir + "/memory.max", std::to_string(memBytes)) == 0) {
+        c.mem = true;
+        writeCgroupFile(dir + "/memory.oom.group", "1"); // OOM 时杀整组
+    }
+    // 线程也计入 pids，故留足余量；精确进程数由轮询判定
+    unsigned long long pidsCap = maxProcs > 0 ? (unsigned long long)maxProcs * 64ULL : 0;
+    if (pidsCap > 0 &&
+        writeCgroupFile(dir + "/pids.max", std::to_string(pidsCap)) == 0)
+        c.pids = true;
+
+    if (!c.mem && !c.pids) {
+        rmdir(dir.c_str());
+        c.dir.clear();
+    }
+    return c;
+}
+
+inline void cleanupCgroup(const CgroupLimits& c) {
+    if (c.dir.empty()) return;
+    writeCgroupFile(c.dir + "/cgroup.kill", "1"); // kernel ≥ 5.14
+    if (rmdir(c.dir.c_str()) != 0)
+        sbxDebugLog("cgroup-rmdir", errno, 0);
+}
+
+// 子进程 → 父进程的安装状态记录（fork 后 async-signal-safe 裸写）：
+// magic 'C','J', level, mountBits, stage, 0
+//   stage: 0=安装完成 3=stdio 4=挂载/只读根 5=chdir 6=seccomp
+// mountBits: 1=workdir bind, 2=tmp bind, 4=proc, 8=sys umount, 16=ro root
+inline void sbxWriteStatus(int fd, unsigned char level, unsigned char mounts,
+                           unsigned char stage) {
+    if (fd < 0) return;
+    unsigned char b[6] = { 'C', 'J', level, mounts, stage, 0 };
+    (void)!write(fd, b, sizeof(b));
+}
+
 #ifndef SECCOMP_RET_KILL_PROCESS
 #define SECCOMP_RET_KILL_PROCESS 0x80000000U
 #endif
@@ -1119,9 +1360,14 @@ inline std::vector<struct sock_filter> buildSeccompFilter(bool denyProcessCreate
         jmp(BPF_JMP | BPF_JSET | BPF_K, 0x00010000u, 1, 0);
         stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (unsigned int)EPERM);
         stmt(BPF_LD | BPF_W | BPF_ABS, 0);  // A 之前是 flags → 重新载入 nr
-        rule(__NR_setsid, SECCOMP_RET_ERRNO | (unsigned int)EPERM);    // setsid
-        rule(__NR_setpgid, SECCOMP_RET_ERRNO | (unsigned int)EPERM);   // setpgid
     }
+    // 恒定规则: 禁止脱离当前进程组/会话——父进程按进程组整组击杀,
+    // 若允许 setsid/setpgid, 子进程可另起会话逃过 kill(-pid)。
+    // (子进程自身在安装过滤器之前已完成 setpgid(0,0))
+#ifdef __NR_setsid
+    rule(__NR_setsid, SECCOMP_RET_ERRNO | (unsigned int)EPERM);    // setsid
+#endif
+    rule(__NR_setpgid, SECCOMP_RET_ERRNO | (unsigned int)EPERM);   // setpgid
     // 敌意系统调用 → SIGSYS (mount/namespace/ptrace/提权/时钟/模块/网络配置...)
     static const long killNrs[] = {
         __NR_mount, __NR_umount2, __NR_pivot_root, __NR_swapon, __NR_swapoff,
@@ -1146,6 +1392,16 @@ inline std::vector<struct sock_filter> buildSeccompFilter(bool denyProcessCreate
 #endif
 #ifdef __NR_uselib
         __NR_uselib,
+#endif
+#ifdef __NR_fsopen
+        __NR_fsopen, __NR_fsconfig, __NR_fsmount, __NR_fspick, __NR_move_mount,
+        __NR_open_tree, __NR_mount_setattr,
+#endif
+#ifdef __NR_keyctl
+        __NR_keyctl, __NR_add_key, __NR_request_key,
+#endif
+#ifdef __NR_open_by_handle_at
+        __NR_open_by_handle_at, __NR_name_to_handle_at,
 #endif
     };
     for (long nr : killNrs) rule((unsigned int)nr, SECCOMP_RET_KILL_PROCESS);
@@ -1271,6 +1527,9 @@ struct LinuxChildCtx {
     std::string workDirReal;     // canonical 后的可写绑定路径
     std::string tmpDir;          // canonical 临时目录 (TMPDIR 或 /tmp)
     bool applySeccomp = false;
+    bool requireRo = false;      // untrusted 必须只读根生效，否则子进程拒绝执行
+    bool strictLevel = false;    // untrusted 必须 level>=2，否则子进程拒绝执行
+    std::string cgroupProcs;     // cgroup v2 的 cgroup.procs 路径（空=未启用）
     std::vector<struct sock_filter> filter;
     char uidMap[64];
     char gidMap[64];
@@ -1281,7 +1540,9 @@ struct LinuxChildCtx {
 //   1. 命名空间阶梯: trusted=false 依次尝试 CLONE_NEWUSER|NEWNS|NEWPID|NEWNET|
 //      NEWIPC|NEWUTS → 仅 USER|NS → 普通 fork; trusted=true 直接普通 fork。
 //   2. 只读根 + 可写绑定: make-rprivate / → 绑定 workDir 与临时目录 → 全新 /proc、
-//      卸载 /sys → remount,bind,ro / (任一步失败则跳过, 文件权限兜底)。
+//      卸载 /sys → remount,bind,ro /。untrusted 严格模式要求只读根必须生效，
+//      任一关键步失败即 SANDBOX_ERROR 拒跑 (fail-closed)；各步结果汇总进
+//      status 管道与 meta.sandbox（ro_root / level）。
 //   3. 网络: NEWNET 空网卡 + seccomp 拒绝 socket 双重兜底。
 //   4. 环境: 最小白名单 (buildMinEnv, 语义对齐 Windows) + extraEnv。
 //   5. maxProcesses: untrusted 且上限为 1 时 seccomp 拒绝创建进程 (对齐
@@ -1354,6 +1615,7 @@ inline SandboxResult sandbox_run(
     }
     // 进程数控制: untrusted 且上限 1 → seccomp 直接拒绝创建进程 (对齐 Windows
     // ActiveProcessLimit=1 的失败语义, 线程不受限); 其余场景父进程轮询进程组计数。
+    // maxProcesses == 0 两侧一致：不限进程数。
     bool denyProcessCreate = !trusted && maxProcesses == 1;
     static const int kSbxCaps = probeSandboxCaps();
 #ifdef CLIJUDGE_SECCOMP_ARCH
@@ -1365,6 +1627,41 @@ inline SandboxResult sandbox_run(
     // B3: seccomp 不可用 (探测失败/非受支持架构) 时必须退回轮询计数 —
     // 否则 denyProcessCreate 挂起而过滤器没装, 进程数完全不受限。
     if (!ctx.applySeccomp) denyProcessCreate = false;
+
+    // ── 严格策略（untrusted）────────────────────────────────
+    // level<2 或只读根未生效 → 拒绝运行（fail-closed）。受限环境可显式设置
+    // CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1 降级，meta.sandbox 仍标注实际口径。
+    const char* degradedEnv = getenv("CLIJUDGE_SANDBOX_ALLOW_DEGRADED");
+    const bool allowDegraded = degradedEnv && degradedEnv[0] == '1';
+    ctx.strictLevel = !trusted && !allowDegraded;
+    ctx.requireRo = !trusted && !allowDegraded;
+
+    // 预检 uid_map 不可写 → 阶梯只能落到 level0；严格模式直接拒跑（不创建子进程）
+    if (ctx.strictLevel && !(kSbxCaps & 1)) {
+        sbxDebugLog("policy-level", 0, 0);
+        writeMeta(metaFile, -1, 0, 0, "SANDBOX_ERROR",
+                  ",\"sandbox\":{\"level\":0,\"ro_root\":false,"
+                  "\"mem_scope\":\"process\",\"proc_scope\":\"process\"}");
+        return result;
+    }
+
+    // cgroup v2：整棵进程树的内存/进程数聚合；拿不到时降级为主进程口径
+    CgroupLimits cg = trusted ? CgroupLimits()
+                              : setupCgroup((size_t)memLimitMB * 1024 * 1024 * 2, maxProcesses);
+    ctx.cgroupProcs = cg.dir.empty() ? "" : (cg.dir + "/cgroup.procs");
+
+    // 子进程 → 父进程安装状态管道（写端 CLOEXEC：exec 成功后自动关闭）
+    int statusFd[2] = { -1, -1 };
+    if (pipe2(statusFd, O_CLOEXEC) != 0)
+        statusFd[0] = statusFd[1] = -1;
+
+    auto metaExtra = [&](bool ro) {
+        std::string e = ",\"sandbox\":{\"level\":" + std::to_string(ctx.level) +
+                        ",\"ro_root\":" + (ro ? "true" : "false") +
+                        ",\"mem_scope\":\"" + (cg.mem ? "cgroup" : "process") + "\"" +
+                        ",\"proc_scope\":\"" + (cg.pids ? "cgroup" : "process") + "\"}";
+        return e;
+    };
 
     static const int kLevelFlags[3] = {
         CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET |
@@ -1387,7 +1684,11 @@ inline SandboxResult sandbox_run(
     }
     if (pid < 0) {
         sbxDebugLog("clone-all", errno, ctx.level);
-        writeMeta(metaFile, -1, 0, 0, "SYSTEM_ERROR");
+        if (statusFd[0] >= 0) close(statusFd[0]);
+        if (statusFd[1] >= 0) close(statusFd[1]);
+        cleanupCgroup(cg);
+        std::string ex = metaExtra(false);
+        writeMeta(metaFile, -1, 0, 0, "SYSTEM_ERROR", ex.c_str());
         return result;
     }
     if (pid > 0) {
@@ -1401,6 +1702,18 @@ inline SandboxResult sandbox_run(
     }
 
     if (pid == 0) {
+        // 状态管道：子进程只写不读
+        if (statusFd[0] >= 0) close(statusFd[0]);
+        const unsigned char sbxLevel = (unsigned char)(ctx.level < 0 ? 0 : ctx.level);
+
+        // 严格模式：untrusted 必须落位完整命名空间 (level 2)，否则拒跑。
+        // 不能在父进程判定——level 只有阶梯实际克隆尝试后才确定。
+        if (ctx.strictLevel && ctx.level < 2) {
+            sbxDebugLog("policy-level", 0, ctx.level);
+            sbxWriteStatus(statusFd[1], sbxLevel, 0, 2);
+            _exit(126);
+        }
+
         // 用户命名空间映射 (level>=1): 子进程自写; 失败即中止
         if (ctx.level >= 1) {
             if (!writeProcFile("/proc/self/setgroups", "deny"))
@@ -1408,17 +1721,28 @@ inline SandboxResult sandbox_run(
             if (!writeProcFile("/proc/self/uid_map", ctx.uidMap)) {
                 sbxDebugLog("uid_map", errno, ctx.level);
                 sbxDebugAttr("uid_map", ctx.level);
+                sbxWriteStatus(statusFd[1], sbxLevel, 0, 2);
                 _exit(126);
             }
             if (!writeProcFile("/proc/self/gid_map", ctx.gidMap)) {
                 sbxDebugLog("gid_map", errno, ctx.level);
                 sbxDebugAttr("gid_map", ctx.level);
+                sbxWriteStatus(statusFd[1], sbxLevel, 0, 2);
                 _exit(126);
             }
         }
 
         // 独立进程组：超时/OOM 时父进程 kill(-pid) 可整组击杀
         setpgid(0, 0);
+
+        // cgroup 自挂：必须在 /sys 卸载与根只读之前完成（此后 /sys/fs/cgroup
+        // 在子进程命名空间内不可达）。父进程随后再兜底一次。
+        if (!ctx.cgroupProcs.empty()) {
+            char pidBuf[32];
+            int pn = snprintf(pidBuf, sizeof(pidBuf), "%d\n", (int)getpid());
+            if (pn > 0 && !writeProcFile(ctx.cgroupProcs.c_str(), pidBuf))
+                sbxDebugLog("cgroup-self", errno, ctx.level);
+        }
 
         struct rlimit rl;
         if (timeLimitMs > 0) {
@@ -1450,15 +1774,27 @@ inline SandboxResult sandbox_run(
             int errFd = io->fdStderr;
             if (inFd < 0 && !io->stdinPath.empty()) {
                 inFd = open(io->stdinPath.c_str(), O_RDONLY);
-                if (inFd < 0) { sbxDebugLog("io-stdin", errno, ctx.level); _exit(126); }
+                if (inFd < 0) {
+                    sbxDebugLog("io-stdin", errno, ctx.level);
+                    sbxWriteStatus(statusFd[1], sbxLevel, 0, 3);
+                    _exit(126);
+                }
             }
             if (outFd < 0 && !io->stdoutPath.empty()) {
                 outFd = open(io->stdoutPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                if (outFd < 0) { sbxDebugLog("io-stdout", errno, ctx.level); _exit(126); }
+                if (outFd < 0) {
+                    sbxDebugLog("io-stdout", errno, ctx.level);
+                    sbxWriteStatus(statusFd[1], sbxLevel, 0, 3);
+                    _exit(126);
+                }
             }
             if (errFd < 0 && !io->stderrPath.empty()) {
                 errFd = open(io->stderrPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                if (errFd < 0) { sbxDebugLog("io-stderr", errno, ctx.level); _exit(126); }
+                if (errFd < 0) {
+                    sbxDebugLog("io-stderr", errno, ctx.level);
+                    sbxWriteStatus(statusFd[1], sbxLevel, 0, 3);
+                    _exit(126);
+                }
             }
             if (inFd >= 0 && inFd != STDIN_FILENO) { dup2(inFd, STDIN_FILENO); if (inFd > STDERR_FILENO) close(inFd); }
             if (outFd >= 0 && outFd != STDOUT_FILENO) { dup2(outFd, STDOUT_FILENO); if (outFd > STDERR_FILENO) close(outFd); }
@@ -1466,23 +1802,54 @@ inline SandboxResult sandbox_run(
         }
 
         // 命名空间挂载: 私有化 → 绑定可写目录 → 全新 /proc → 卸载 /sys → 只读根
+        // 每一步都检查返回值并累计 mountBits（供父进程写 meta、判定只读根是否生效）
+        unsigned char mountBits = 0;
         if (ctx.level >= 1) {
             if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0) {
-                if (!ctx.workDirReal.empty())
-                    mount(ctx.workDirReal.c_str(), ctx.workDirReal.c_str(), NULL, MS_BIND, NULL);
-                if (!ctx.tmpDir.empty())
-                    mount(ctx.tmpDir.c_str(), ctx.tmpDir.c_str(), NULL, MS_BIND, NULL);
+                if (!ctx.workDirReal.empty()) {
+                    if (mount(ctx.workDirReal.c_str(), ctx.workDirReal.c_str(),
+                              NULL, MS_BIND, NULL) == 0)
+                        mountBits |= 1;
+                    else
+                        sbxDebugLog("bind-workdir", errno, ctx.level);
+                }
+                if (!ctx.tmpDir.empty()) {
+                    if (mount(ctx.tmpDir.c_str(), ctx.tmpDir.c_str(),
+                              NULL, MS_BIND, NULL) == 0)
+                        mountBits |= 2;
+                    else
+                        sbxDebugLog("bind-tmp", errno, ctx.level);
+                }
                 umount2("/proc", MNT_DETACH);
-                mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
-                umount2("/sys", MNT_DETACH);
-                mount(NULL, "/", NULL,
-                      MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL);
+                if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) == 0)
+                    mountBits |= 4;
+                else
+                    sbxDebugLog("mount-proc", errno, ctx.level);
+                if (umount2("/sys", MNT_DETACH) == 0)
+                    mountBits |= 8;
+                else
+                    sbxDebugLog("umount-sys", errno, ctx.level);
+                if (mount(NULL, "/", NULL,
+                          MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) == 0)
+                    mountBits |= 16;
+                else
+                    sbxDebugLog("ro-root", errno, ctx.level);
+            } else {
+                sbxDebugLog("make-rprivate", errno, ctx.level);
             }
+        }
+
+        // 严格模式：只读根必须真正生效（level>=1 才有挂载操作；level 0 已在上面拒跑）
+        if (ctx.requireRo && !(mountBits & 16)) {
+            sbxDebugLog("policy-ro", 0, ctx.level);
+            sbxWriteStatus(statusFd[1], sbxLevel, mountBits, 4);
+            _exit(126);
         }
 
         if (!workingDir.empty()) {
             if (chdir(workingDir.c_str()) != 0) {
                 sbxDebugLog("chdir", errno, ctx.level);
+                sbxWriteStatus(statusFd[1], sbxLevel, mountBits, 5);
                 _exit(126);
             }
         }
@@ -1503,10 +1870,14 @@ inline SandboxResult sandbox_run(
         // 关闭继承自父进程的全部多余 fd。多线程并行评测/双进程管道评测下,
         // 父进程同时持有其它评测的管道端; 不关闭会导致对端永远读不到 EOF。
         // 此时 0/1/2 已是需要的句柄, 其余 (≥3) 一律关闭后再 exec。
+        // statusFd[1] 例外：seccomp 安装成功后才写最终状态并显式关闭。
         {
             long openMax = sysconf(_SC_OPEN_MAX);
             if (openMax < 0 || openMax > 4096) openMax = 1024;
-            for (int fd = 3; fd < (int)openMax; fd++) close(fd);
+            for (int fd = 3; fd < (int)openMax; fd++) {
+                if (fd == statusFd[1]) continue;
+                close(fd);
+            }
         }
 
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -1517,9 +1888,14 @@ inline SandboxResult sandbox_run(
             prog.filter = ctx.filter.data();
             if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
                 sbxDebugLog("seccomp", errno, ctx.level);
+                sbxWriteStatus(statusFd[1], sbxLevel, mountBits, 6);
                 _exit(126); // 过滤器安装失败 → 拒绝执行 (fail-closed)
             }
         }
+
+        // 安装全部完成：上报实际 level/挂载口径，然后关闭写端（CLOEXEC 双保险）
+        sbxWriteStatus(statusFd[1], sbxLevel, mountBits, 0);
+        if (statusFd[1] >= 0) close(statusFd[1]);
 
         execve(resolved.c_str(), argv.data(), envp.data());
         _exit(127); // exec 失败
@@ -1527,6 +1903,18 @@ inline SandboxResult sandbox_run(
 
     // 父进程兜底设置进程组（防子进程先于 setpgid 退出的竞态无害）
     setpgid(pid, pid);
+
+    // 父进程不写状态管道；关闭写端以便读到 EOF（子进程写完/exec 成功后关闭）
+    if (statusFd[1] >= 0) close(statusFd[1]);
+    statusFd[1] = -1;
+
+    // cgroup 兜底：子进程若在自挂前失败，父进程再挂一次（写入的目标始终是子进程 pid）
+    if (!ctx.cgroupProcs.empty()) {
+        char pidBuf[32];
+        int pn = snprintf(pidBuf, sizeof(pidBuf), "%d\n", (int)pid);
+        if (pn > 0 && !writeProcFile(ctx.cgroupProcs.c_str(), pidBuf))
+            sbxDebugLog("cgroup-parent", errno, ctx.level);
+    }
 
     auto start = std::chrono::steady_clock::now();
     int status = 0;
@@ -1551,9 +1939,11 @@ inline SandboxResult sandbox_run(
             break;
         }
 
-        size_t hwm = readVmHwmKB(pid);
-        if (hwm > peakKB) peakKB = hwm;
-        if (memLimitKB > 0 && hwm > memLimitKB) {
+        // 内存采样：有 cgroup 时取整棵进程树的 memory.current，否则退回主进程 VmHWM
+        size_t curKB = cg.mem ? readCgroupKB(cg.dir + "/memory.current")
+                              : readVmHwmKB(pid);
+        if (curKB > peakKB) peakKB = curKB;
+        if (memLimitKB > 0 && curKB > memLimitKB) {
             oom = true;
             break;
         }
@@ -1577,6 +1967,26 @@ inline SandboxResult sandbox_run(
 
     // 回收时的 rusage 复核（覆盖轮询间隙超限后进程自行退出的场景）
     if ((size_t)ru.ru_maxrss > peakKB) peakKB = (size_t)ru.ru_maxrss;
+    // cgroup 整树峰值（memory.peak, kernel ≥ 5.19；读不到则保持轮询/rusage 结果）
+    if (cg.mem) {
+        size_t treePeak = readCgroupKB(cg.dir + "/memory.peak");
+        if (treePeak > peakKB) peakKB = treePeak;
+    }
+
+    // 子进程安装状态：stage=0 隔离链完整安装；>0 中途失败；-1 未收到记录
+    // （进程在写状态前被击杀）。mountBits 用于 meta.sandbox.ro_root 的真实口径。
+    int sbxStage = -1;
+    unsigned char sbxMounts = 0;
+    if (statusFd[0] >= 0) {
+        unsigned char b[6] = { 0, 0, 0, 0, 0, 0 };
+        ssize_t n = read(statusFd[0], b, sizeof(b));
+        close(statusFd[0]);
+        if (n == (ssize_t)sizeof(b) && b[0] == 'C' && b[1] == 'J') {
+            ctx.level = (int)b[2];
+            sbxMounts = b[3];
+            sbxStage = (int)b[4];
+        }
+    }
 
     // SIGXCPU（CPU 软限触发）视为超时
     if (!timedOut && !oom && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU)
@@ -1607,19 +2017,33 @@ inline SandboxResult sandbox_run(
     unsigned int timeUsed = (unsigned int)std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start).count();
 
+    // 沙箱安装失败：状态管道报告 stage>0，或保留退出码 126/127（两侧统一约定）
+    const bool sandboxError =
+        (sbxStage > 0) ||
+        (exited && WIFEXITED(status) && (exitCode == 126 || exitCode == 127));
+    // seccomp 击杀（SIGSYS）单独标识，便于上层区分“程序违规”与普通 RE
+    const bool seccompKilled =
+        (exited && WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS);
+
     const char* signal = "null";
-    if (oom) signal = "MEMORY_LIMIT";
+    if (sandboxError) signal = "SANDBOX_ERROR";
+    else if (oom) signal = "MEMORY_LIMIT";
     else if (timedOut) signal = "SIGKILL";
+    else if (seccompKilled) signal = "SECCOMP";
     else if (procLimited) signal = "PROC_LIMIT";
     else if (outLimited) signal = "OUTPUT_LIMIT";
 
-    writeMeta(metaFile, exitCode, timeUsed, peakKB, signal);
+    // 清理 cgroup 目录（必须在读取 memory.peak 之后）
+    cleanupCgroup(cg);
+
+    writeMeta(metaFile, exitCode, timeUsed, peakKB, signal,
+              metaExtra((sbxMounts & 16) != 0).c_str());
 
     result.exitCode = exitCode;
     result.timeUsedMs = timeUsed;
     result.memoryUsedKB = peakKB;
     result.signal = signal;
-    result.success = true;
+    result.success = !sandboxError;
     return result;
 }
 

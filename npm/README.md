@@ -59,9 +59,10 @@ With a temporary working directory, data written by the program is captured thro
 | Field | Description |
 | --- | --- |
 | `exitCode` | Program exit code |
-| `signal` | `null` / `SIGKILL` (timeout) / `MEMORY_LIMIT` / `OUTPUT_LIMIT` / `PROC_LIMIT` |
+| `signal` | `null` / `SIGKILL` (timeout) / `MEMORY_LIMIT` / `OUTPUT_LIMIT` / `PROC_LIMIT` / `SECCOMP` (blocked syscall) / `SANDBOX_ERROR` (isolation failed, fail-closed) |
 | `timedOut` | `signal === 'SIGKILL'` |
 | `memoryExceeded` / `outputExceeded` / `processLimitExceeded` | Convenience flags |
+| `sandboxError` / `seccompKilled` | `signal === 'SANDBOX_ERROR'` / `signal === 'SECCOMP'` |
 | `timeMs`, `memoryKB` | Measured time and peak memory |
 | `stdout`, `stderr` | Captured output (max 16 MB per stream) |
 | `stdoutTruncated`, `stderrTruncated` | Whether the 16 MB capture cap was hit |
@@ -72,7 +73,11 @@ With a temporary working directory, data written by the program is captured thro
 
 - Untrusted runs (`trusted: false`) apply the same restrictions as CliJudge judging:
   Windows uses a write-restricted Low-IL token; Linux drops namespaces, applies seccomp,
-  a read-only root and `RLIMIT_*`.
+  a read-only root, cgroup v2 limits and `RLIMIT_*`.
+- On Linux, untrusted runs are fail-closed: if full isolation (namespaces + read-only
+  root) cannot be established, the kernel reports `SANDBOX_ERROR` instead of running
+  the program. Restricted hosts (e.g. containers with unprivileged user namespaces
+  disabled) can opt into graceful degradation with `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1`.
 - On Windows the effective working directory (`cwd`, or the generated temp directory)
   has its integrity label lowered; **do not point `cwd` at system or personal folders**.
 - The child gets a minimal environment whitelist; secrets in `process.env` are not inherited.

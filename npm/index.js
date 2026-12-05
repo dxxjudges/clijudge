@@ -65,6 +65,8 @@ function normalize(res, encoding) {
     memoryExceeded: signal === 'MEMORY_LIMIT',
     outputExceeded: signal === 'OUTPUT_LIMIT',
     processLimitExceeded: signal === 'PROC_LIMIT',
+    sandboxError: signal === 'SANDBOX_ERROR',
+    seccompKilled: signal === 'SECCOMP',
     timeMs: res.timeMs,
     memoryKB: res.memoryKB,
     stdout: decode(res.stdout, encoding),
@@ -102,7 +104,8 @@ function buildRequest(options) {
  * @param {boolean} [options.trusted=false] relax isolation (compilers / SPJ only)
  * @param {'utf8'|'buffer'} [options.encoding='utf8']
  * @returns {{exitCode:number,signal:string,timedOut:boolean,memoryExceeded:boolean,
- *            outputExceeded:boolean,processLimitExceeded:boolean,timeMs:number,
+ *            outputExceeded:boolean,processLimitExceeded:boolean,
+ *            sandboxError:boolean,seccompKilled:boolean,timeMs:number,
  *            memoryKB:number,stdout:string|Buffer,stderr:string|Buffer,
  *            stdoutTruncated:boolean,stderrTruncated:boolean}}
  */

@@ -919,6 +919,15 @@ inline RunOutcome readRunOutcome(const std::string& metaFile,
     if (signal == "MEMORY_LIMIT") {
         out.status = JudgeStatus::MEMORY_LIMIT_EXCEEDED;
         out.message = "Memory Limit Exceeded";
+    } else if (signal == "SANDBOX_ERROR") {
+        // 沙箱隔离链安装失败 (fail-closed): 未真正隔离，拒绝给出评判结论
+        out.status = JudgeStatus::SYSTEM_ERROR;
+        out.message = "System Error: sandbox isolation failed";
+    } else if (signal == "SECCOMP") {
+        // 程序触发了被 seccomp 拦截的敌意系统调用 (SIGSYS)
+        out.status = JudgeStatus::RUNTIME_ERROR;
+        out.message = "Runtime Error: forbidden system call";
+        if (!out.error.empty()) out.message += "\n" + trimTail(out.error, 1000);
     } else if (signal == "PROC_LIMIT") {
         // 进程数超限 (沙箱轮询杀进程组), 不是超时 — 原因是选手代码 fork 了子进程
         out.status = JudgeStatus::RUNTIME_ERROR;
@@ -1176,6 +1185,8 @@ inline CompareResult runSpecialJudge(const std::string& spjExe,
                          "Special Judge Runtime Error (process limit exceeded)");
     if (signal == "MEMORY_LIMIT" || signal == "OUTPUT_LIMIT")
         return mkCompare(JudgeStatus::SPECIAL_JUDGE_RE, 0, "Special Judge Runtime Error");
+    if (signal == "SANDBOX_ERROR")
+        return mkCompare(JudgeStatus::SYSTEM_ERROR, 0, "System Error: special judge sandbox failure");
     if (signal == "SYSTEM_ERROR")
         return mkCompare(JudgeStatus::SYSTEM_ERROR, 0, "System Error: special judge");
 
