@@ -1,6 +1,10 @@
 #!/bin/bash
 # CliJudge Linux smoke - report fixes + ide de-shell + custom language
 set -u
+# 冒烟测试验证的是判题功能而非隔离强度。CI runner (Ubuntu 24.04) 与 Termux 默认
+# 禁止非特权 user namespace（uid_map 不可写），严格 fail-closed 会令所有 untrusted
+# 用例返回 SE；此处显式允许降级，生产默认仍为 fail-closed。
+export CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1
 BIN="${CIJUDGE_BIN:-$(cd "$(dirname "$0")/.." && pwd)/clijudge}"
 TROOT="${TMPDIR:-/tmp}/cj_lx_smoke"
 export CLIJUDGE_DATA_DIR="$TROOT/data"

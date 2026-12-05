@@ -150,6 +150,9 @@ jobs:
           g++ -std=c++17 -O2 -Wall -I include -pthread -o dxx-judge-kernel-linux.bin npm/kernel_main.cpp
 
       - name: Smoke test kernel
+        env:
+          # CI runner 限制非特权 user namespace，允许降级仅为验证功能
+          CLIJUDGE_SANDBOX_ALLOW_DEGRADED: '1'
         run: |
           echo '{"exe":"/bin/echo","args":["hi"],"timeLimitMs":1000}' \
             | ./dxx-judge-kernel-linux.bin | grep -q '"ok":true'
@@ -192,6 +195,9 @@ jobs:
           g++ -std=c++17 -O2 -Wall -I include -pthread -o dxx-judge-kernel-linux-arm64.bin npm/kernel_main.cpp
 
       - name: Smoke test kernel
+        env:
+          # CI runner 限制非特权 user namespace，允许降级仅为验证功能
+          CLIJUDGE_SANDBOX_ALLOW_DEGRADED: '1'
         run: |
           echo '{"exe":"/bin/echo","args":["hi"],"timeLimitMs":1000}' \
             | ./dxx-judge-kernel-linux-arm64.bin | grep -q '"ok":true'
