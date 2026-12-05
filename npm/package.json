@@ -1,6 +1,6 @@
 {
   "name": "dxx-judge-kernel",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "CliJudge sandbox kernel for Node.js: run untrusted executables with time/memory/process limits",
   "keywords": [
     "sandbox",
