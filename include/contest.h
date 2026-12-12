@@ -331,6 +331,28 @@ public:
                 ? task.compareModeCliJudge
                 : clijudge::cdf::comparisonModeToCliJudge(task.comparisonMode);
             problemJson["problem"]["problem_type"] = clijudge::cdf::taskTypeToCliJudge(task.taskType);
+
+            // 文件 IO: 优先用导出侧 ioModeCliJudge 精确还原; 第三方 CDF 按
+            // standardInputCheck/standardOutputCheck 推导 (Lemon 文件 IO 语义)。
+            std::string ioMode = task.ioModeCliJudge;
+            if (ioMode.empty()) {
+                ioMode = ((!task.standardInputCheck || !task.standardOutputCheck) &&
+                          !task.inputFileName.empty() && !task.outputFileName.empty())
+                    ? "file" : "stdio";
+            }
+            std::string ioInName, ioOutName;
+            if (ioMode == "file" &&
+                (!clijudge::sbxNormalizeRelPath(task.inputFileName, ioInName) ||
+                 !clijudge::sbxNormalizeRelPath(task.outputFileName, ioOutName))) {
+                std::cerr << clijudge::lang::tr(
+                    "contest.cdf_invalid_file_io",
+                    "Warning: invalid file IO names in CDF, falling back to stdio.")
+                          << std::endl;
+                ioMode = "stdio";
+            }
+            problemJson["problem"]["io_mode"] = ioMode;
+            problemJson["problem"]["input_file"] = ioMode == "file" ? ioInName : "";
+            problemJson["problem"]["output_file"] = ioMode == "file" ? ioOutName : "";
             problemJson["problem"]["is_public"] = true;
             problemJson["problem"]["is_hidden"] = false;
             problemJson["problem"]["spj_code"] = task.spjCode;
@@ -537,10 +559,17 @@ public:
                 json task;
                 task["problemTitle"] = p.value("title", "");
                 task["sourceFileName"] = srcName;
-                task["inputFileName"] = srcName + ".in";
-                task["outputFileName"] = srcName + ".out";
-                task["standardInputCheck"] = true;
-                task["standardOutputCheck"] = true;
+                // 文件 IO: Lemon 语义为 standard*Check=false + 指定文件名;
+                // 另写 ioModeCliJudge 供往返精确保留 (stdio 题即使残留文件名也不误判)
+                std::string ioMode = p.value("io_mode", "stdio");
+                std::string ioIn = p.value("input_file", "");
+                std::string ioOut = p.value("output_file", "");
+                const bool fileIo = (ioMode == "file");
+                task["inputFileName"] = fileIo && !ioIn.empty() ? ioIn : (srcName + ".in");
+                task["outputFileName"] = fileIo && !ioOut.empty() ? ioOut : (srcName + ".out");
+                task["standardInputCheck"] = !fileIo;
+                task["standardOutputCheck"] = !fileIo;
+                task["ioModeCliJudge"] = ioMode;
                 task["taskType"] = clijudge::cdf::cliJudgeToTaskType(pType);
                 task["subFolderCheck"] = false;
                 std::string cjMode = p.value("compare_mode", "text_strict");

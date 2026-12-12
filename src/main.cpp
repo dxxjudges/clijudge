@@ -476,7 +476,7 @@ int main(int argc, char* argv[]) {
             if (argc < 4 ||
                 strcmp(argv[3], "help") == 0 || strcmp(argv[3], "-h") == 0 ||
                 strcmp(argv[3], "--help") == 0) {
-                std::cerr << clijudge::lang::tr("usage.problem_create", "Usage: clijudge problem create [title] [-background md] [-describe md] [-exampleio in out] [-instyle md] [-outstyle md] [-compare mode] [-spj-code md] [-spj-exe path] [-float-abs tol] [-float-rel tol] [-type type] [-subtask-mode mode] [-answer-ext ext] [-source-name name] [-dependence json] [-interactor file] [-grader dir] [-generator file] [-generator-exe path]") << std::endl;
+                std::cerr << clijudge::lang::tr("usage.problem_create", "Usage: clijudge problem create [title] [-background md] [-describe md] [-exampleio in out] [-instyle md] [-outstyle md] [-compare mode] [-spj-code md] [-spj-exe path] [-float-abs tol] [-float-rel tol] [-type type] [-subtask-mode mode] [-answer-ext ext] [-source-name name] [-dependence json] [-interactor file] [-grader dir] [-generator file] [-generator-exe path] [-io-mode stdio|file] [-input-file name] [-output-file name]") << std::endl;
                 return 1;
             }
             std::string title = argv[3];
@@ -485,6 +485,7 @@ int main(int argc, char* argv[]) {
             std::string problemType, answerExt, sourceName, subtaskMode;
             std::string dependenceJson, interactorFile, graderDir;
             std::string generatorFile, generatorExe;
+            std::string ioMode, inputFile, outputFile;
             double floatAbsTol = 0.0, floatRelTol = 0.0;
 
             // 解析可选参数
@@ -528,6 +529,12 @@ int main(int argc, char* argv[]) {
                     generatorFile = argv[++i];
                 } else if (strcmp(argv[i], "-generator-exe") == 0 && i + 1 < argc) {
                     generatorExe = argv[++i];
+                } else if (strcmp(argv[i], "-io-mode") == 0 && i + 1 < argc) {
+                    ioMode = argv[++i];
+                } else if (strcmp(argv[i], "-input-file") == 0 && i + 1 < argc) {
+                    inputFile = argv[++i];
+                } else if (strcmp(argv[i], "-output-file") == 0 && i + 1 < argc) {
+                    outputFile = argv[++i];
                 }
             }
 
@@ -538,7 +545,8 @@ int main(int argc, char* argv[]) {
                                                   problemType, answerExt, sourceName,
                                                   subtaskMode, dependenceJson,
                                                   interactorFile, graderDir,
-                                                  generatorFile, generatorExe);
+                                                  generatorFile, generatorExe,
+                                                  ioMode, inputFile, outputFile);
         } else if (subCmd == "delete") {
             if (argc < 4) {
                 std::cerr << clijudge::lang::tr("usage.problem_delete", "Usage: clijudge problem delete [id]") << std::endl;
@@ -548,7 +556,7 @@ int main(int argc, char* argv[]) {
             return clijudge::problem::cmdDelete(dataDir, id);
         } else if (subCmd == "edit") {
             if (argc < 4) {
-                std::cerr << clijudge::lang::tr("usage.problem_edit", "Usage: clijudge problem edit [id] [-title title] [-background md] [-describe md] [-exampleio in out] [-instyle md] [-outstyle md] [-compare mode] [-spj-code md] [-spj-exe path] [-float-abs tol] [-float-rel tol] [-type type] [-subtask-mode mode] [-answer-ext ext] [-source-name name] [-dependence json] [-interactor file] [-grader dir] [-generator file] [-generator-exe path]") << std::endl;
+                std::cerr << clijudge::lang::tr("usage.problem_edit", "Usage: clijudge problem edit [id] [-title title] [-background md] [-describe md] [-exampleio in out] [-instyle md] [-outstyle md] [-compare mode] [-spj-code md] [-spj-exe path] [-float-abs tol] [-float-rel tol] [-type type] [-subtask-mode mode] [-answer-ext ext] [-source-name name] [-dependence json] [-interactor file] [-grader dir] [-generator file] [-generator-exe path] [-io-mode stdio|file] [-input-file name] [-output-file name]") << std::endl;
                 return 1;
             }
             int id = parseInt(argv[3]);
@@ -557,6 +565,7 @@ int main(int argc, char* argv[]) {
             std::string problemType, answerExt, sourceName, subtaskMode;
             std::string dependenceJson, interactorFile, graderDir;
             std::string generatorFile, generatorExe;
+            std::string ioMode, inputFile, outputFile;
             double floatAbsTol = 0.0, floatRelTol = 0.0;
 
             // 解析可选参数
@@ -602,6 +611,12 @@ int main(int argc, char* argv[]) {
                     generatorFile = argv[++i];
                 } else if (strcmp(argv[i], "-generator-exe") == 0 && i + 1 < argc) {
                     generatorExe = argv[++i];
+                } else if (strcmp(argv[i], "-io-mode") == 0 && i + 1 < argc) {
+                    ioMode = argv[++i];
+                } else if (strcmp(argv[i], "-input-file") == 0 && i + 1 < argc) {
+                    inputFile = argv[++i];
+                } else if (strcmp(argv[i], "-output-file") == 0 && i + 1 < argc) {
+                    outputFile = argv[++i];
                 }
             }
 
@@ -612,7 +627,8 @@ int main(int argc, char* argv[]) {
                                                problemType, answerExt, sourceName,
                                                subtaskMode, dependenceJson,
                                                interactorFile, graderDir,
-                                               generatorFile, generatorExe);
+                                               generatorFile, generatorExe,
+                                               ioMode, inputFile, outputFile);
         } else if (subCmd == "view") {
             if (argc < 4) {
                 std::cerr << clijudge::lang::tr("usage.problem_view", "Usage: clijudge problem view [id]") << std::endl;

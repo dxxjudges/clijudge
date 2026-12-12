@@ -34,6 +34,12 @@
 //   6. 进程数: maxProcesses==1 时 seccomp 拒绝创建进程；其余按进程组轮询
 //   7. 126/127 统一视为沙箱安装失败 → SANDBOX_ERROR（与 Windows 侧一致）
 //
+// 文件 IO（双平台）:
+//   sandbox_run(..., fileMounts) 把主机文件/目录以只读方式放到 workingDir 下的
+//   相对路径（如 "data/1.in"），程序直接按相对路径打开即可。Linux 用
+//   bind mount + remount ro；Windows 无挂载命名空间，复制到目标并置只读属性
+//   （原始文件不会被程序修改）。相对路径拒绝 ".."、绝对路径与符号链接逃逸。
+//
 // 编译: g++ -O2 -static -o clijudge src/main.cpp -lpsapi -luserenv (仅 Windows 需链接库)
 // 用法: 通过 main.cpp 调用 sandbox_run() 函数
 //
@@ -41,9 +47,47 @@
 // 平台强相关逻辑各自实现）；仅平台无关部分（元数据写入）提取为公共段。
 
 #include <string>
+#include <vector>
 #include <cstdio>
 
 namespace clijudge {
+
+// ── 沙箱内额外文件映射（文件 IO 题目）────────────────────────
+// hostPath:    主机上的文件或目录
+// sandboxPath: 沙箱内相对于 workingDir 的路径（如 "data/1.in"），程序按相对
+//              路径打开即可。只读语义：Linux 用 bind mount + remount ro；
+//              Windows 无挂载命名空间，复制到目标并置只读属性（原始文件
+//              不会被程序修改）。
+struct SandboxFileMount {
+    std::string hostPath;
+    std::string sandboxPath;
+};
+
+// 归一化沙箱内相对路径：统一为 a/b/c；拒绝绝对路径、盘符、"." / ".."、
+// 空组件与末尾分隔符，防止逃出 workingDir。
+inline bool sbxNormalizeRelPath(const std::string& rel, std::string& out) {
+    out.clear();
+    size_t end = rel.size();
+    while (end > 0 && (rel[end - 1] == '/' || rel[end - 1] == '\\')) end--;
+    if (end == 0) return false;
+    const std::string s = rel.substr(0, end);
+    if (s[0] == '/' || s[0] == '\\') return false;
+    if (s.size() >= 2 && s[1] == ':' &&
+        ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')))
+        return false;
+    std::string cur;
+    for (size_t i = 0; i <= s.size(); i++) {
+        if (i == s.size() || s[i] == '/' || s[i] == '\\') {
+            if (cur.empty() || cur == "." || cur == "..") return false;
+            if (!out.empty()) out += '/';
+            out += cur;
+            cur.clear();
+        } else {
+            cur += s[i];
+        }
+    }
+    return !out.empty();
+}
 
 // 平台各自实现：保证 meta 路径可用（恶意预置同名目录时删除占位）
 inline void ensureMetaPath(const char* path);
@@ -104,6 +148,7 @@ inline void writeMeta(const char* path, int exitCode, unsigned long timeMs,
 #include <mutex>
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "psapi.lib")
@@ -651,6 +696,96 @@ inline bool treeLimitExceededW(const std::wstring& root, size_t limit,
     return treeLimitExceededWRec(root, limit, base, 0, entries);
 }
 
+// ── 文件 IO: 把主机目录内容复制进已存在的目标目录 ───────────
+// 跳过 reparse point（符号链接/联接），防止跟随到沙箱外。
+inline bool sbxCopyDirIntoW(const std::wstring& src, const std::wstring& dst, int depth) {
+    if (depth > kSbxScanMaxDepth) return false;
+    std::wstring pattern = src + L"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool ok = true;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { ok = false; continue; }
+        std::wstring s = src + L"\\" + fd.cFileName;
+        std::wstring d = dst + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!CreateDirectoryW(d.c_str(), NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                ok = false;
+                continue;
+            }
+            if (!sbxCopyDirIntoW(s, d, depth + 1)) ok = false;
+        } else {
+            if (!CopyFileW(s.c_str(), d.c_str(), FALSE)) { ok = false; continue; }
+            DWORD attrs = GetFileAttributesW(d.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES)
+                SetFileAttributesW(d.c_str(), attrs | FILE_ATTRIBUTE_READONLY);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
+// ── 文件 IO: 按相对路径把主机文件/目录放进 workingDir ────────
+// Windows 无挂载命名空间 → 复制实现（原始文件不被程序修改）。逐级创建并
+// 校验目标目录，拒绝 reparse point，防止工作目录内预置的联接把复制导向外部。
+inline void sbxApplyFileMountsW(const std::string& workingDir,
+                                const std::vector<SandboxFileMount>& mounts) {
+    if (mounts.empty() || workingDir.empty()) return;
+    std::error_code ec;
+    std::wstring rootW = utf8ToWide(std::filesystem::absolute(workingDir, ec).string().c_str());
+    if (ec) rootW = utf8ToWide(workingDir.c_str());
+    for (const auto& fm : mounts) {
+        std::string rel;
+        if (fm.hostPath.empty() || !sbxNormalizeRelPath(fm.sandboxPath, rel)) continue;
+        std::wstring hostW = utf8ToWide(fm.hostPath.c_str());
+        DWORD ha = GetFileAttributesW(hostW.c_str());
+        if (ha == INVALID_FILE_ATTRIBUTES || (ha & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        const bool hostDir = (ha & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+        std::wstring dst = rootW;
+        bool bad = false;
+        size_t pos = 0;
+        while (true) {
+            size_t sep = rel.find('/', pos);
+            bool last = (sep == std::string::npos);
+            std::string comp = rel.substr(pos, last ? std::string::npos : sep - pos);
+            std::wstring next = dst + L"\\" + utf8ToWide(comp.c_str());
+            DWORD da = GetFileAttributesW(next.c_str());
+            if (last && !hostDir) {
+                // 目标文件: 已存在且为目录/联接 → 拒绝覆盖
+                if (da != INVALID_FILE_ATTRIBUTES &&
+                    ((da & FILE_ATTRIBUTE_DIRECTORY) || (da & FILE_ATTRIBUTE_REPARSE_POINT))) {
+                    bad = true;
+                    break;
+                }
+            } else {
+                if (da == INVALID_FILE_ATTRIBUTES) {
+                    if (!CreateDirectoryW(next.c_str(), NULL) &&
+                        GetLastError() != ERROR_ALREADY_EXISTS) { bad = true; break; }
+                    da = GetFileAttributesW(next.c_str());
+                }
+                if (da == INVALID_FILE_ATTRIBUTES ||
+                    (da & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                    !(da & FILE_ATTRIBUTE_DIRECTORY)) { bad = true; break; }
+            }
+            dst = next;
+            if (last) break;
+            pos = sep + 1;
+        }
+        if (bad) continue;
+
+        if (hostDir) {
+            sbxCopyDirIntoW(hostW, dst, 0);
+        } else if (CopyFileW(hostW.c_str(), dst.c_str(), FALSE)) {
+            DWORD attrs = GetFileAttributesW(dst.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES)
+                SetFileAttributesW(dst.c_str(), attrs | FILE_ATTRIBUTE_READONLY);
+        }
+    }
+}
+
 // ── 主运行函数 ─────────────────────────────────────────────
 // timeLimitMs: 时间限制（毫秒）
 // memLimitMB: 内存限制（MB）
@@ -658,7 +793,7 @@ inline bool treeLimitExceededW(const std::wstring& root, size_t limit,
 // metaFile: 元数据输出文件路径
 // exePath: 要执行的程序路径
 // args: 程序参数列表
-// fileIoMode: 是否启用文件IO模式（兼容保留）
+// fileIoMode: 兼容保留（文件 IO 由 fileMounts 实现）
 // io: 标准句柄配置（nullptr = 继承本进程句柄）
 // workingDir: 子进程工作目录（空 = 继承）
 // extraEnv: 追加环境变量 "K=V"
@@ -666,6 +801,7 @@ inline bool treeLimitExceededW(const std::wstring& root, size_t limit,
 // trusted: 可信运行（编译器 / Special Judge 等需要在临时目录写文件的工具）。
 //          true 时 Windows 分支跳过受限令牌与低完整性级别（与 LemonLime
 //          的非沙箱编译一致）; 选手程序必须保持 false。
+// fileMounts: 额外文件/目录映射到 workingDir 下的相对路径（只读）。
 inline SandboxResult sandbox_run(
     DWORD timeLimitMs,
     SIZE_T memLimitMB,
@@ -678,7 +814,8 @@ inline SandboxResult sandbox_run(
     const std::string& workingDir = "",
     const std::vector<std::string>& extraEnv = {},
     size_t outputLimitBytes = 0,
-    bool trusted = false
+    bool trusted = false,
+    const std::vector<SandboxFileMount>& fileMounts = {}
 ) {
     SandboxResult result = { 0, 0, 0, "null", false };
     (void)fileIoMode;
@@ -700,12 +837,19 @@ inline SandboxResult sandbox_run(
     if (cmdShellTail) {
         // cmd /c 的尾部由 cmd 解析：每个参数也按独立 token 转义，
         // 避免含空格/引号的参数被 cmd 拆分或改变命令结构。
-        cmdLine += " /c \"";
-        for (size_t i = 1; i < args.size(); i++) {
-            if (i > 1) cmdLine += " ";
-            cmdLine += quoteCmdArg(args[i].c_str());
+        // 单一参数视为完整命令串（如 "type a & type b"）：原样交给 cmd，
+        // 不能再整体加引号，否则 cmd 会把整串当作带引号的程序名解析。
+        if (args.size() == 2) {
+            cmdLine += " /c ";
+            cmdLine += args[1];
+        } else {
+            cmdLine += " /c \"";
+            for (size_t i = 1; i < args.size(); i++) {
+                if (i > 1) cmdLine += " ";
+                cmdLine += quoteCmdArg(args[i].c_str());
+            }
+            cmdLine += "\"";
         }
-        cmdLine += "\"";
     } else {
         for (const auto& arg : args) {
             cmdLine += " ";
@@ -785,6 +929,9 @@ inline SandboxResult sandbox_run(
         workingDirW = utf8ToWide(workingDir.c_str());
         workingDirPtr = workingDirW.c_str();
     }
+
+    // 文件 IO: 把额外文件/目录复制进工作目录（须在 Low-IL 重标与基线快照之前）
+    sbxApplyFileMountsW(workingDir, fileMounts);
 
     // 低完整性级别设置
     bool lowIl = true;
@@ -1521,7 +1668,61 @@ inline int probeSandboxCaps() {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 3;
 }
 
+// ── 文件 IO: 在 workDir 内逐级创建目录，拒绝符号链接组件 ─────
+// 防止工作目录中预置的 "data -> /etc" 之类链接把创建/挂载导向沙箱外。
+inline bool sbxMakeDirTreeUnder(const std::string& baseReal, const std::string& rel,
+                                std::string& out) {
+    std::string cur = baseReal;
+    size_t pos = 0;
+    while (true) {
+        size_t sep = rel.find('/', pos);
+        bool last = (sep == std::string::npos);
+        std::string comp = rel.substr(pos, last ? std::string::npos : sep - pos);
+        cur += "/" + comp;
+        struct stat st;
+        if (lstat(cur.c_str(), &st) != 0) {
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+        } else if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+            return false;
+        }
+        if (last) break;
+        pos = sep + 1;
+    }
+    out = cur;
+    return true;
+}
+
+// ── 文件 IO: 为文件型映射准备父目录与占位目标文件 ─────────────
+// bind mount 文件要求目标已存在；占位必须是普通文件（拒绝链接/目录）。
+inline bool sbxPrepareFileUnder(const std::string& baseReal, const std::string& rel,
+                                std::string& out) {
+    size_t sep = rel.rfind('/');
+    std::string parentRel = (sep == std::string::npos) ? std::string() : rel.substr(0, sep);
+    std::string leaf = (sep == std::string::npos) ? rel : rel.substr(sep + 1);
+    std::string dir = baseReal;
+    if (!parentRel.empty() && !sbxMakeDirTreeUnder(baseReal, parentRel, dir)) return false;
+    std::string target = dir + "/" + leaf;
+    struct stat st;
+    if (lstat(target.c_str(), &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            if (unlink(target.c_str()) != 0) return false;
+        } else if (!S_ISREG(st.st_mode)) {
+            return false;
+        }
+    }
+    int fd = open(target.c_str(), O_WRONLY | O_CREAT, 0644);
+    if (fd < 0) return false;
+    close(fd);
+    out = target;
+    return true;
+}
+
 // ── fork/clone 子进程初始化上下文（父进程内构建, 子进程只读）──────
+struct SbxFioMount {
+    std::string host;    // 主机路径（bind 源）
+    std::string target;  // workingDir 内的绝对目标路径
+};
+
 struct LinuxChildCtx {
     int level = 0;               // 2=完整命名空间 1=user+mnt 0=普通 fork
     std::string workDirReal;     // canonical 后的可写绑定路径
@@ -1530,6 +1731,7 @@ struct LinuxChildCtx {
     bool requireRo = false;      // untrusted 必须只读根生效，否则子进程拒绝执行
     bool strictLevel = false;    // untrusted 必须 level>=2，否则子进程拒绝执行
     std::string cgroupProcs;     // cgroup v2 的 cgroup.procs 路径（空=未启用）
+    std::vector<SbxFioMount> fioMounts; // 文件 IO: 额外只读绑定（父进程构建）
     std::vector<struct sock_filter> filter;
     char uidMap[64];
     char gidMap[64];
@@ -1564,7 +1766,8 @@ inline SandboxResult sandbox_run(
     const std::string& workingDir = "",
     const std::vector<std::string>& extraEnv = {},
     size_t outputLimitBytes = 0,
-    bool trusted = false
+    bool trusted = false,
+    const std::vector<SandboxFileMount>& fileMounts = {}
 ) {
     SandboxResult result = { 0, 0, 0, "null", false };
     (void)fileIoMode;
@@ -1612,6 +1815,44 @@ inline SandboxResult sandbox_run(
         ctx.tmpDir = std::filesystem::weakly_canonical(
             std::string((tmpEnv && tmpEnv[0]) ? tmpEnv : "/tmp"), ec).string();
         if (ec) ctx.tmpDir.clear();
+    }
+
+    // ── 文件 IO: 在父进程内完成路径校验、建目录与占位文件 ─────
+    // 子进程只做 mount(); 同时保证目标不逃出 workingDir（拒绝符号链接组件）。
+    if (!fileMounts.empty()) {
+        if (ctx.workDirReal.empty()) {
+            sbxDebugLog("fio-noworkdir", 0, 0);
+        } else {
+            for (const auto& fm : fileMounts) {
+                std::string rel;
+                if (!sbxNormalizeRelPath(fm.sandboxPath, rel)) {
+                    sbxDebugLog("fio-relpath", 0, 0);
+                    continue;
+                }
+                if (fm.hostPath.empty()) {
+                    sbxDebugLog("fio-host", ENOENT, 0);
+                    continue;
+                }
+                std::error_code fec;
+                if (!std::filesystem::exists(fm.hostPath, fec)) {
+                    sbxDebugLog("fio-host", ENOENT, 0);
+                    continue;
+                }
+                // 转绝对路径：子进程 mount() 时不受 cwd 影响
+                std::string hostAbs = std::filesystem::absolute(fm.hostPath, fec).string();
+                if (fec) hostAbs = fm.hostPath;
+                const bool hostDir = std::filesystem::is_directory(fm.hostPath, fec);
+                std::string target;
+                const bool prepared = hostDir
+                    ? sbxMakeDirTreeUnder(ctx.workDirReal, rel, target)
+                    : sbxPrepareFileUnder(ctx.workDirReal, rel, target);
+                if (!prepared) {
+                    sbxDebugLog("fio-target", errno, 0);
+                    continue;
+                }
+                ctx.fioMounts.push_back({ hostAbs, target });
+            }
+        }
     }
     // 进程数控制: untrusted 且上限 1 → seccomp 直接拒绝创建进程 (对齐 Windows
     // ActiveProcessLimit=1 的失败语义, 线程不受限); 其余场景父进程轮询进程组计数。
@@ -1820,6 +2061,19 @@ inline SandboxResult sandbox_run(
                     else
                         sbxDebugLog("bind-tmp", errno, ctx.level);
                 }
+                // 文件 IO: 额外文件/目录只读绑定（目标已由父进程准备在 workDir 内）
+                for (size_t fi = 0; fi < ctx.fioMounts.size(); fi++) {
+                    const char* src = ctx.fioMounts[fi].host.c_str();
+                    const char* tgt = ctx.fioMounts[fi].target.c_str();
+                    if (mount(src, tgt, NULL, MS_BIND, NULL) != 0) {
+                        sbxDebugLog("fio-bind", errno, ctx.level);
+                        continue;
+                    }
+                    if (mount(NULL, tgt, NULL,
+                              MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV,
+                              NULL) != 0)
+                        sbxDebugLog("fio-ro", errno, ctx.level);
+                }
                 umount2("/proc", MNT_DETACH);
                 if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL) == 0)
                     mountBits |= 4;
@@ -1838,6 +2092,9 @@ inline SandboxResult sandbox_run(
                 sbxDebugLog("make-rprivate", errno, ctx.level);
             }
         }
+        // level 0（可信/降级）没有挂载命名空间，无法提供额外只读绑定
+        if (ctx.level < 1 && !ctx.fioMounts.empty())
+            sbxDebugLog("fio-nomnt", 0, ctx.level);
 
         // 严格模式：只读根必须真正生效（level>=1 才有挂载操作；level 0 已在上面拒跑）
         if (ctx.requireRo && !(mountBits & 16)) {

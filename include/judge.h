@@ -1240,6 +1240,9 @@ struct TestCaseContext {
     double extraRatio = 0.1;
     std::string runCwd;      // 子进程工作目录 (空 = ioDir)
     bool trustedRun = false; // 可信运行 (communication_exec grader)
+    bool fileIo = false;     // 文件 IO 题目 (程序读写 cwd 下的输入/输出文件)
+    std::string fileInputName;  // 相对 cwd 的输入文件名 (如 "sum.in")
+    std::string fileOutputName; // 相对 cwd 的输出文件名 (如 "sum.out")
 };
 
 // ioDir: 选手沙箱工作目录 (含 _stdin/_stdout/_stderr/_meta, 是选手 cwd)
@@ -1263,6 +1266,38 @@ inline TestCaseResult judgeTestCase(int tcId, int maxScore,
     // 选手输出文件 (SPJ 运行时按绝对路径读取)
     std::string actualPath = platform::pathJoin(ioDir, "_stdout.txt");
 
+    // 文件 IO: 测试输入写到选手 cwd 的输入文件, 判定读取同目录的输出文件;
+    // 标准答案始终只落 dataDir, 选手运行期间工作目录中不存在答案文件。
+    std::string fileInPath, fileOutPath;
+    std::string stdinData = inputData;
+    if (ctx.fileIo) {
+        std::string relIn, relOut;
+        if (!clijudge::sbxNormalizeRelPath(ctx.fileInputName, relIn) ||
+            !clijudge::sbxNormalizeRelPath(ctx.fileOutputName, relOut)) {
+            result.status = JudgeStatus::SYSTEM_ERROR;
+            result.message = "System Error: invalid file IO names";
+            return result;
+        }
+        const std::string runCwd = ctx.runCwd.empty() ? ioDir : ctx.runCwd;
+        fileInPath = platform::pathJoin(runCwd, relIn);
+        fileOutPath = platform::pathJoin(runCwd, relOut);
+        stdinData.clear();  // 文件 IO 下 stdin 无意义
+    }
+    // 每次运行前重写输入并清除旧输出 (TLE 重跑时防止选手改写输入或读到残留)
+    auto prepareFileIo = [&]() -> bool {
+        if (!ctx.fileIo) return true;
+        std::error_code ec;
+        fs::create_directories(fs::path(fileInPath).parent_path(), ec);
+        fs::create_directories(fs::path(fileOutPath).parent_path(), ec);
+        fs::remove(fileOutPath, ec);
+        return writeFileContent(fileInPath, inputData);
+    };
+    if (!prepareFileIo()) {
+        result.status = JudgeStatus::SYSTEM_ERROR;
+        result.message = "System Error: cannot write input file " + ctx.fileInputName;
+        return result;
+    }
+
     // 裸命令名 (python3/java/node) 无路径分隔符, 由执行层 PATH 解析, 此处无法 exists
     bool hasPathSep = ctx.exePath.find_first_of("/\\") != std::string::npos;
     if (ctx.exePath.empty() || (hasPathSep && !fs::exists(ctx.exePath))) {
@@ -1272,7 +1307,7 @@ inline TestCaseResult judgeTestCase(int tcId, int maxScore,
     }
 
     size_t outputLimit = settings::getFileWriteLimitBytes();
-    RunOutcome out = runProgram(ctx.exePath, ctx.exeArgs, inputData,
+    RunOutcome out = runProgram(ctx.exePath, ctx.exeArgs, stdinData,
                                 ctx.timeLimitMs, ctx.memoryLimitMB,
                                 ioDir, ctx.runCwd, outputLimit, ctx.trustedRun);
 
@@ -1286,7 +1321,8 @@ inline TestCaseResult judgeTestCase(int tcId, int maxScore,
     };
     while (withinGrace(out) && attempts < ctx.rejudgeTimes) {
         attempts++;
-        out = runProgram(ctx.exePath, ctx.exeArgs, inputData,
+        if (!prepareFileIo()) break;
+        out = runProgram(ctx.exePath, ctx.exeArgs, stdinData,
                          ctx.timeLimitMs, ctx.memoryLimitMB,
                          ioDir, ctx.runCwd, outputLimit, ctx.trustedRun);
     }
@@ -1298,6 +1334,19 @@ inline TestCaseResult judgeTestCase(int tcId, int maxScore,
         result.status = out.status;
         result.message = out.message;
         return result;
+    }
+
+    // 文件 IO: 从输出文件读取选手结果; 文件缺失按 WA 处理
+    std::string actualContent = out.output;
+    if (ctx.fileIo) {
+        std::error_code fec;
+        if (!fs::exists(fileOutPath, fec)) {
+            result.status = JudgeStatus::WRONG_ANSWER;
+            result.message = "Wrong Answer (output file not found: " + ctx.fileOutputName + ")";
+            return result;
+        }
+        actualContent = readFileContent(fileOutPath);
+        actualPath = fileOutPath;  // SPJ 直接读取选手真实输出文件
     }
 
     // 比较 / Special Judge
@@ -1318,7 +1367,7 @@ inline TestCaseResult judgeTestCase(int tcId, int maxScore,
                              inputPath, actualPath, expectedPath,
                              maxScore, dataDir);
     } else {
-        cr = compareOutputs(ctx.compareMode, expectedOutput, out.output,
+        cr = compareOutputs(ctx.compareMode, expectedOutput, actualContent,
                             maxScore, ctx.floatAbsTol, ctx.floatRelTol);
     }
     result.status = cr.status;
@@ -1695,6 +1744,30 @@ inline JudgeResult judgeSubmission(
     int defaultTimeLimit = p.value("time_limit", 1000);
     int defaultMemoryLimit = p.value("memory_limit", 256);
 
+    // 文件 IO 配置: io_mode=file 时程序按 input_file/output_file 读写工作目录内文件;
+    // stdio(默认) 保持原有标准输入输出语义。非 traditional 题型不使用该配置。
+    std::string ioMode = p.value("io_mode", "stdio");
+    if (ioMode.empty()) ioMode = "stdio";
+    std::string fileInName = p.value("input_file", "");
+    std::string fileOutName = p.value("output_file", "");
+    bool fileIo = false;
+    if (ioMode == "file") {
+        std::string n1, n2;
+        if (!clijudge::sbxNormalizeRelPath(fileInName, n1) ||
+            !clijudge::sbxNormalizeRelPath(fileOutName, n2)) {
+            result.status = JudgeStatus::SYSTEM_ERROR;
+            result.compileError = "File IO requires valid input_file and output_file names";
+            return result;
+        }
+        fileInName = n1;
+        fileOutName = n2;
+        fileIo = (pType == "traditional");
+    } else if (ioMode != "stdio") {
+        result.status = JudgeStatus::SYSTEM_ERROR;
+        result.compileError = "Invalid io_mode: " + ioMode + " (expected stdio|file)";
+        return result;
+    }
+
     // 进程内首次访问评测设置 (线程池启动前完成静态初始化)
     settings::get();
 
@@ -2052,6 +2125,9 @@ inline JudgeResult judgeSubmission(
     ctx.spjExe = spjPath;
     ctx.rejudgeTimes = settings::getRejudgeTimes();
     ctx.extraRatio = settings::getDefaultExtraTimeRatio();
+    ctx.fileIo = fileIo;
+    ctx.fileInputName = fileInName;
+    ctx.fileOutputName = fileOutName;
 
     // 评测线程池 (原子取号, 结果写入独立槽位)
     size_t n = tasks.size();

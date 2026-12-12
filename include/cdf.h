@@ -83,6 +83,7 @@ struct CdfTask {
     std::string specialJudge;
     // CliJudge 扩展字段 (Lemon 忽略未知键; 用于往返保留精确语义)
     std::string compareModeCliJudge;  // 原始 compare_mode 字符串 (非空时优先)
+    std::string ioModeCliJudge;       // 原始 io_mode ("stdio"/"file"; 空=按 standard* 推导)
     std::string spjCode;              // spj 源码 (评测期编译的 SPJ)
     bool hasFloatTol = false;         // 导出了 floatAbsTol/floatRelTol
     double floatAbsTol = 0.0;
@@ -159,6 +160,7 @@ inline CdfTask parseTask(const json& j) {
     task.realPrecision = j.value("realPrecision", 3);
     task.specialJudge = j.value("specialJudge", "");
     task.compareModeCliJudge = j.value("compareModeCliJudge", "");
+    task.ioModeCliJudge = j.value("ioModeCliJudge", "");
     task.spjCode = j.value("spjCode", "");
     if (j.contains("floatAbsTol") && j.contains("floatRelTol") &&
         j["floatAbsTol"].is_number() && j["floatRelTol"].is_number()) {
@@ -289,6 +291,7 @@ inline json taskToJson(const CdfTask& task) {
     j["realPrecision"] = task.realPrecision;
     j["specialJudge"] = task.specialJudge;
     if (!task.compareModeCliJudge.empty()) j["compareModeCliJudge"] = task.compareModeCliJudge;
+    if (!task.ioModeCliJudge.empty()) j["ioModeCliJudge"] = task.ioModeCliJudge;
     if (!task.spjCode.empty()) j["spjCode"] = task.spjCode;
     if (task.hasFloatTol) {
         j["floatAbsTol"] = task.floatAbsTol;

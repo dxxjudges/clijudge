@@ -208,6 +208,9 @@ public:
                 {"subtask_mode", "simple"},
                 {"problem_type", "traditional"},
                 {"compare_mode", "text_strict"},
+                {"io_mode", "stdio"},
+                {"input_file", ""},
+                {"output_file", ""},
                 {"float_abs_tolerance", 0.0},
                 {"float_rel_tolerance", 0.0},
                 {"spj_code", ""},
@@ -683,6 +686,41 @@ inline bool applyTypeOptions(json& updates,
     return true;
 }
 
+// ── 文件 IO 配置: io_mode=stdio(默认)/file; file 需给出输入/输出文件名 ──
+// 文件名必须是工作目录内的相对路径 (判题时按相对路径打开)。
+inline bool applyIoOptions(json& updates, const std::string& ioMode,
+                           const std::string& inputFile, const std::string& outputFile) {
+    if (!ioMode.empty()) {
+        if (ioMode != "stdio" && ioMode != "file") {
+            std::cerr << clijudge::lang::trf(
+                "problem.invalid_io_mode", "Invalid io mode: {0} (expected stdio|file)",
+                {ioMode}) << std::endl;
+            return false;
+        }
+        updates["io_mode"] = ioMode;
+    }
+    std::string norm;
+    if (!inputFile.empty()) {
+        if (!clijudge::sbxNormalizeRelPath(inputFile, norm)) {
+            std::cerr << clijudge::lang::trf(
+                "problem.invalid_input_file", "Invalid input file name (must be a relative path): {0}",
+                {inputFile}) << std::endl;
+            return false;
+        }
+        updates["input_file"] = norm;
+    }
+    if (!outputFile.empty()) {
+        if (!clijudge::sbxNormalizeRelPath(outputFile, norm)) {
+            std::cerr << clijudge::lang::trf(
+                "problem.invalid_output_file", "Invalid output file name (must be a relative path): {0}",
+                {outputFile}) << std::endl;
+            return false;
+        }
+        updates["output_file"] = norm;
+    }
+    return true;
+}
+
 inline int cmdCreate(const std::string& dataDir, const std::string& title,
                      const std::string& background = "",
                      const std::string& describe = "",
@@ -703,7 +741,10 @@ inline int cmdCreate(const std::string& dataDir, const std::string& title,
                      const std::string& interactorFile = "",
                      const std::string& graderDir = "",
                      const std::string& generatorFile = "",
-                     const std::string& generatorExe = "") {
+                     const std::string& generatorExe = "",
+                     const std::string& ioMode = "",
+                     const std::string& inputFile = "",
+                     const std::string& outputFile = "") {
     ProblemStore store(dataDir);
     int id = store.create(title);
 
@@ -749,6 +790,11 @@ inline int cmdCreate(const std::string& dataDir, const std::string& title,
     if (!applyTypeOptions(updates, problemType, answerExt, sourceName, subtaskMode,
                           dependenceJson, interactorFile, graderDir,
                           generatorFile, generatorExe)) {
+        store.deleteProblem(id);
+        return 1;
+    }
+    // 文件 IO 选项
+    if (!applyIoOptions(updates, ioMode, inputFile, outputFile)) {
         store.deleteProblem(id);
         return 1;
     }
@@ -840,6 +886,14 @@ inline int cmdView(const std::string& dataDir, int id) {
     std::cout << clijudge::lang::trf("problem.is_public", "Public: {0}", {p.value("is_public", true) ? clijudge::lang::tr("problem.yes", "Yes") : clijudge::lang::tr("problem.no", "No")}) << std::endl;
     std::cout << clijudge::lang::trf("problem.is_hidden", "Hidden: {0}", {p.value("is_hidden", false) ? clijudge::lang::tr("problem.yes", "Yes") : clijudge::lang::tr("problem.no", "No")}) << std::endl;
 
+    // 文件 IO
+    std::string ioMode = p.value("io_mode", "stdio");
+    if (ioMode == "file") {
+        std::cout << clijudge::lang::tr("problem.io_mode_file", "IO Mode: file") << std::endl;
+        std::cout << clijudge::lang::tr("problem.input_file_label", "Input File: ") << p.value("input_file", "") << std::endl;
+        std::cout << clijudge::lang::tr("problem.output_file_label", "Output File: ") << p.value("output_file", "") << std::endl;
+    }
+
     // Special Judge 相关信息
     std::string problemType = p.value("problem_type", "traditional");
     std::string compareMode = p.value("compare_mode", "text_strict");
@@ -903,7 +957,10 @@ inline int cmdEdit(const std::string& dataDir, int id,
                     const std::string& interactorFile = "",
                     const std::string& graderDir = "",
                     const std::string& generatorFile = "",
-                    const std::string& generatorExe = "") {
+                    const std::string& generatorExe = "",
+                    const std::string& ioMode = "",
+                    const std::string& inputFile = "",
+                    const std::string& outputFile = "") {
     ProblemStore store(dataDir);
 
     json updates;
@@ -950,6 +1007,10 @@ inline int cmdEdit(const std::string& dataDir, int id,
     if (!applyTypeOptions(updates, problemType, answerExt, sourceName, subtaskMode,
                           dependenceJson, interactorFile, graderDir,
                           generatorFile, generatorExe)) {
+        return 1;
+    }
+    // 文件 IO 选项
+    if (!applyIoOptions(updates, ioMode, inputFile, outputFile)) {
         return 1;
     }
 
