@@ -56,10 +56,10 @@ function decode(res, encoding) {
   return encoding === 'buffer' ? buf : buf.toString(encoding || 'utf8');
 }
 
-function normalize(res, encoding) {
-  const signal = res.signal || 'null';
+function normalizeSide(side, encoding) {
+  const signal = (side && side.signal) || 'null';
   return {
-    exitCode: res.exitCode,
+    exitCode: side ? side.exitCode : undefined,
     signal,
     timedOut: signal === 'SIGKILL',
     memoryExceeded: signal === 'MEMORY_LIMIT',
@@ -67,13 +67,21 @@ function normalize(res, encoding) {
     processLimitExceeded: signal === 'PROC_LIMIT',
     sandboxError: signal === 'SANDBOX_ERROR',
     seccompKilled: signal === 'SECCOMP',
-    timeMs: res.timeMs,
-    memoryKB: res.memoryKB,
-    stdout: decode(res.stdout, encoding),
-    stderr: decode(res.stderr, encoding),
-    stdoutTruncated: !!res.stdoutTruncated,
-    stderrTruncated: !!res.stderrTruncated
+    timeMs: side ? side.timeMs : undefined,
+    memoryKB: side ? side.memoryKB : undefined,
+    stdout: decode(side ? side.stdout : '', encoding),
+    stderr: decode(side ? side.stderr : '', encoding),
+    stdoutTruncated: !!(side && side.stdoutTruncated),
+    stderrTruncated: !!(side && side.stderrTruncated)
   };
+}
+
+function normalize(res, encoding) {
+  const out = normalizeSide(res, encoding);
+  if (res.peer) out.peer = normalizeSide(res.peer, encoding);
+  if (res.checker) out.checker = normalizeSide(res.checker, encoding);
+  if (res.pairMode) out.pairMode = res.pairMode;
+  return out;
 }
 
 function buildRequest(options) {
@@ -102,12 +110,25 @@ function buildRequest(options) {
  * @param {number} [options.maxProcesses=1]
  * @param {number} [options.outputLimitBytes=0]
  * @param {boolean} [options.trusted=false] relax isolation (compilers / SPJ only)
+ * @param {object} [options.interactor]   交互题/通信题: 与 exe 的 stdio 对接的对端进程
+ * @param {string} options.interactor.exe
+ * @param {string[]} [options.interactor.args]
+ * @param {Object<string,string>} [options.interactor.env]
+ * @param {object} [options.selfInteraction] 自交互题: 同一 exe 再跑一份并互连 stdio
+ * @param {string[]} [options.selfInteraction.args0]
+ * @param {string[]} [options.selfInteraction.args1]
+ * @param {Object<string,string>} [options.selfInteraction.env0]
+ * @param {Object<string,string>} [options.selfInteraction.env1]
+ * @param {object} [options.checker]      主程序结束后运行的检查器（退出码 0 = 通过）
+ * @param {string} options.checker.exe
+ * @param {string[]} [options.checker.args]
  * @param {'utf8'|'buffer'} [options.encoding='utf8']
  * @returns {{exitCode:number,signal:string,timedOut:boolean,memoryExceeded:boolean,
  *            outputExceeded:boolean,processLimitExceeded:boolean,
  *            sandboxError:boolean,seccompKilled:boolean,timeMs:number,
  *            memoryKB:number,stdout:string|Buffer,stderr:string|Buffer,
- *            stdoutTruncated:boolean,stderrTruncated:boolean}}
+ *            stdoutTruncated:boolean,stderrTruncated:boolean,
+ *            pairMode?:string,peer?:object,checker?:object}}
  */
 function run(options) {
   const req = buildRequest(options);

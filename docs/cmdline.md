@@ -69,6 +69,7 @@ data/
 | 其它 | 自定义语言（见下） | 未注册的扩展名评测为 `CE`（Unsupported language） |
 
 - 仅 `answers_only` 题型接受**目录**或 **`.zip`** 提交（逐文件比对同名答案）。
+- `interaction` / `self_interaction` / `communication_exec` 也可直接提交已编译的可执行文件（免编译）。
 - 编译器本身在可信模式下运行，超时上限 `judge.compile_time_limit_ms`（默认 10000ms）；选手代码在沙箱中执行。
 - 沙箱：Windows 使用 Job Object + 受限令牌；Linux 使用 user/mount/pid/net/uts/ipc 命名空间 + seccomp 系统调用过滤 + 只读根文件系统 + 环境变量白名单 + 子进程数上限（超出后 SIGKILL 击杀）。
 
@@ -110,6 +111,23 @@ data/
 | `spj_testlib` | testlib SPJ：解析 stderr 的 `ok` / `partially correct (N)` / `points X` 等 |
 
 非 `text_strict` 的比较模式会自动把题型置为 `traditional`（`-type` 在其后解析，可覆盖）。
+
+### 题型
+
+| `-type` | 评测方式 |
+|------|------|
+| `traditional` | 单进程运行，按 `compare_mode` 比对 `output_data`（配合任意 SPJ 即**构造题/输出校验题**：选手输出合法构造，由 SPJ 校验） |
+| `answers_only` | 不编译；提交目录或 `.zip` 作答包，逐文件比对同名答案 |
+| `interaction` | 选手与交互器双进程管道互通；交互器 stderr 支持 testlib 判定 |
+| `self_interaction` | **自交互题**：同一份选手可执行文件跑两份并互相管道通信 |
+| `communication` | 选手源码与 `grader_files` 合并编译成单一可执行文件，按 traditional 判定 |
+| `communication_exec` | 选手与 grader 分别编译，grader 为主进程自行启动选手 |
+
+`self_interaction` 约定：
+
+- 必须配合 `io_mode=file` 与 `input_file` / `output_file`（否则直接 `SE`）。
+- 每轮测试把输入写到选手工作目录的 `input_file`，两份进程角色分别以参数 `0` / `1` 及环境变量 `CLIJUDGE_ROLE=0/1` 区分，`0.stdout → 1.stdin`、`1.stdout → 0.stdin` 互通。
+- 判定从工作目录的 `output_file` 读取选手答案（文件缺失 → WA）；两侧状态取最差，时间/内存取最大值。
 
 ### 子任务
 
@@ -160,7 +178,7 @@ data/
 | `-spj-code` | 源文件路径 | Special Judge 源码（内嵌 `spj_code`） |
 | `-spj-exe` | 可执行文件路径 | 已编译的 SPJ 可执行文件（`special_judge_exe`） |
 | `-float-abs` / `-float-rel` | 正实数 | 浮点容差（大于 0 才生效） |
-| `-type` | `traditional` / `answers_only` / `interaction` / `communication` / `communication_exec` | 题型 |
+| `-type` | `traditional` / `answers_only` / `interaction` / `self_interaction` / `communication` / `communication_exec` | 题型 |
 | `-answer-ext` | 扩展名（默认 `out`） | `answers_only` 期望答案文件扩展名 |
 | `-source-name` | 文件名 | 选手源文件名（多文件题型） |
 | `-subtask-mode` | `simple` / `group` / `all_or_nothing` | 子任务计分聚合 |

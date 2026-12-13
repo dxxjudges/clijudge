@@ -1708,6 +1708,116 @@ inline TestCaseResult judgeDualTest(int tcId, int maxScore, const json& tc,
     return r;
 }
 
+// ── 自交互题评测 (self_interaction) ──────────────────────────
+// 同一份选手可执行文件跑两份, stdio 互接 (0.stdout → 1.stdin, 1.stdout → 0.stdin);
+// 角色由参数 "0"/"1" 与环境变量 CLIJUDGE_ROLE=0/1 区分。
+// 测试输入写在选手工作目录的 input_file, 判定从同目录 output_file 读取
+// (缺失判 WA); 两侧状态取最差, 时间/内存取最大值。
+inline TestCaseResult judgeSelfTest(int tcId, int maxScore, const json& tc,
+                                    const std::string& exePath,
+                                    const std::string& ioDir,
+                                    const std::string& dataDir,
+                                    const TestCaseContext& ctx) {
+    TestCaseResult r;
+    r.id = tcId;
+    r.score = 0;
+    r.maxScore = maxScore;
+    r.status = JudgeStatus::SYSTEM_ERROR;
+    r.timeUsedMs = 0;
+    r.memoryUsedKB = 0;
+
+    std::string relIn, relOut;
+    if (!clijudge::sbxNormalizeRelPath(ctx.fileInputName, relIn) ||
+        !clijudge::sbxNormalizeRelPath(ctx.fileOutputName, relOut)) {
+        r.message = "System Error: invalid file IO names";
+        return r;
+    }
+
+    fs::create_directories(ioDir);
+    fs::create_directories(dataDir);
+    const std::string runCwd = fs::absolute(ioDir).string();
+    std::string inPath = platform::pathJoin(runCwd, relIn);
+    std::string outPath = platform::pathJoin(runCwd, relOut);
+
+    std::error_code ec;
+    fs::create_directories(fs::path(inPath).parent_path(), ec);
+    fs::create_directories(fs::path(outPath).parent_path(), ec);
+    fs::remove(outPath, ec);   // 防止读取上一轮残留
+    if (!writeFileContent(inPath, tc.value("input_data", ""))) {
+        r.message = "System Error: cannot write input file " + ctx.fileInputName;
+        return r;
+    }
+
+    const int killLimit = computeKillLimitMs(ctx.timeLimitMs, settings::getDefaultExtraTimeRatio());
+
+    clijudge::SandboxPairSpec spec0, spec1;
+    spec0.exe = exePath;
+    spec1.exe = exePath;
+    spec0.args = { "0" };
+    spec1.args = { "1" };
+    spec0.timeLimitMs = killLimit;
+    spec1.timeLimitMs = killLimit;
+    spec0.memoryLimitMB = ctx.memoryLimitMB;
+    spec1.memoryLimitMB = ctx.memoryLimitMB;
+    spec0.maxProcesses = 1;
+    spec1.maxProcesses = 1;
+    spec0.extraEnv = settings::extraEnvList();
+    spec1.extraEnv = settings::extraEnvList();
+    spec0.extraEnv.push_back("CLIJUDGE_ROLE=0");
+    spec1.extraEnv.push_back("CLIJUDGE_ROLE=1");
+
+    clijudge::SandboxPairResult pr = clijudge::sandbox_run_pair(
+        spec0, spec1, runCwd, ioDir, settings::getFileWriteLimitBytes());
+    if (!pr.error.empty()) {
+        r.message = pr.error;
+        return r;
+    }
+
+    RunOutcome r0 = readRunOutcome(pr.aMetaPath, "", pr.aStderrPath, ctx.timeLimitMs);
+    RunOutcome r1 = readRunOutcome(pr.bMetaPath, "", pr.bStderrPath, ctx.timeLimitMs);
+    r.timeUsedMs = std::max(r0.timeUsedMs, r1.timeUsedMs);
+    r.memoryUsedKB = std::max(r0.memoryUsedKB, r1.memoryUsedKB);
+
+    // 任一侧异常 (TLE/MLE/RE/OLE/SE) 优先于答案判定
+    if (r0.status != JudgeStatus::ACCEPTED || r1.status != JudgeStatus::ACCEPTED) {
+        bool bad0 = r0.status != JudgeStatus::ACCEPTED;
+        const RunOutcome& bad = bad0 ? r0 : r1;
+        r.status = bad.status;
+        r.message = std::string("Role ") + (bad0 ? "0" : "1") + ": " + bad.message;
+        return r;
+    }
+
+    if (!fs::exists(outPath)) {
+        r.status = JudgeStatus::WRONG_ANSWER;
+        r.message = "Answer file not found: " + ctx.fileOutputName;
+        return r;
+    }
+
+    CompareResult cr;
+    if (isSpecialJudgeMode(ctx.compareMode)) {
+        std::string inputDummy = platform::pathJoin(dataDir, "self_input.txt");
+        std::string expectedPath = platform::pathJoin(dataDir, "self_expected.txt");
+        if (!writeFileContent(inputDummy, tc.value("input_data", "")) ||
+            !writeFileContent(expectedPath, tc.value("output_data", ""))) {
+            r.message = "System Error: cannot write test data files";
+            return r;
+        }
+        cr = runSpecialJudge(ctx.spjExe, ctx.compareMode, inputDummy, outPath,
+                             expectedPath, maxScore, dataDir);
+    } else {
+        cr = compareOutputs(ctx.compareMode, tc.value("output_data", ""),
+                            readFileContent(outPath), maxScore,
+                            ctx.floatAbsTol, ctx.floatRelTol);
+    }
+    r.status = cr.status;
+    r.score = cr.score < 0 ? 0 : (cr.score > maxScore ? maxScore : cr.score);
+    if (r.status == JudgeStatus::ACCEPTED) r.score = maxScore;
+    if (r.status != JudgeStatus::ACCEPTED && r.status != JudgeStatus::PARTIALLY_CORRECT)
+        r.score = 0;
+    r.message = cr.message;
+    return r;
+}
+
 // ── 完整评判 ─────────────────────────────────────────────────
 inline JudgeResult judgeSubmission(
     const json& problem,
@@ -1751,6 +1861,13 @@ inline JudgeResult judgeSubmission(
     std::string fileInName = p.value("input_file", "");
     std::string fileOutName = p.value("output_file", "");
     bool fileIo = false;
+    if (pType == "self_interaction" && ioMode != "file") {
+        // 自交互题双方通过文件交换数据, 必须声明 file IO
+        result.status = JudgeStatus::SYSTEM_ERROR;
+        result.compileError =
+            "self_interaction requires io_mode=file with input_file and output_file";
+        return result;
+    }
     if (ioMode == "file") {
         std::string n1, n2;
         if (!clijudge::sbxNormalizeRelPath(fileInName, n1) ||
@@ -1761,7 +1878,7 @@ inline JudgeResult judgeSubmission(
         }
         fileInName = n1;
         fileOutName = n2;
-        fileIo = (pType == "traditional");
+        fileIo = (pType == "traditional" || pType == "self_interaction");
     } else if (ioMode != "stdio") {
         result.status = JudgeStatus::SYSTEM_ERROR;
         result.compileError = "Invalid io_mode: " + ioMode + " (expected stdio|file)";
@@ -2137,10 +2254,12 @@ inline JudgeResult judgeSubmission(
     if ((size_t)nThreads > n) nThreads = (int)n;
     if (nThreads < 1) nThreads = 1;
 
-    // 评测分发: answers_only / interaction(双进程) / communication_exec(grader 主进程) / traditional
+    // 评测分发: answers_only / interaction(双进程) / communication_exec(grader 主进程) /
+    //           self_interaction(同一 exe 双进程互连) / traditional
     bool isAnswers = (pType == "answers_only");
     bool isDual = (pType == "interaction" && interactorReady);
     bool isCommExec = (pType == "communication_exec" && graderReady);
+    bool isSelf = (pType == "self_interaction");
 
     auto worker = [&]() {
         for (;;) {
@@ -2206,6 +2325,9 @@ inline JudgeResult judgeSubmission(
                     tcId, tcScore, tc, answersDir, answerExt,
                     local.compareMode, local.floatAbsTol, local.floatRelTol,
                     local.spjExe, ioDir);
+            } else if (isSelf) {
+                testResults[i] = judgeSelfTest(
+                    tcId, tcScore, tc, cr.exePath, ioDir, dataDir, local);
             } else if (isDual) {
                 testResults[i] = judgeDualTest(
                     tcId, tcScore, tc, cr.exePath, cr.exeArgs, graderExe,

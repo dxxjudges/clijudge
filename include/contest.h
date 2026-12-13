@@ -330,7 +330,9 @@ public:
             problemJson["problem"]["compare_mode"] = !task.compareModeCliJudge.empty()
                 ? task.compareModeCliJudge
                 : clijudge::cdf::comparisonModeToCliJudge(task.comparisonMode);
-            problemJson["problem"]["problem_type"] = clijudge::cdf::taskTypeToCliJudge(task.taskType);
+            problemJson["problem"]["problem_type"] = !task.problemTypeCliJudge.empty()
+                ? task.problemTypeCliJudge
+                : clijudge::cdf::taskTypeToCliJudge(task.taskType);
 
             // 文件 IO: 优先用导出侧 ioModeCliJudge 精确还原; 第三方 CDF 按
             // standardInputCheck/standardOutputCheck 推导 (Lemon 文件 IO 语义)。
@@ -381,7 +383,9 @@ public:
                 problemJson["problem"]["float_rel_tolerance"] = eps;
             }
 
-            std::string pType = clijudge::cdf::taskTypeToCliJudge(task.taskType);
+            std::string pType = !task.problemTypeCliJudge.empty()
+                ? task.problemTypeCliJudge
+                : clijudge::cdf::taskTypeToCliJudge(task.taskType);
             json graderFiles = json::object();
 
             // 交互题: interactor 源码 → interactor_code, 可执行文件 → interactor_data;
@@ -571,6 +575,8 @@ public:
                 task["standardOutputCheck"] = !fileIo;
                 task["ioModeCliJudge"] = ioMode;
                 task["taskType"] = clijudge::cdf::cliJudgeToTaskType(pType);
+                // 自交互题等无 CDF TaskType 对应的题型: 原文另存供往返还原
+                task["problemTypeCliJudge"] = pType;
                 task["subFolderCheck"] = false;
                 std::string cjMode = p.value("compare_mode", "text_strict");
                 task["comparisonMode"] = clijudge::cdf::cliJudgeToComparisonMode(cjMode);

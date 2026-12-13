@@ -84,6 +84,7 @@ struct CdfTask {
     // CliJudge 扩展字段 (Lemon 忽略未知键; 用于往返保留精确语义)
     std::string compareModeCliJudge;  // 原始 compare_mode 字符串 (非空时优先)
     std::string ioModeCliJudge;       // 原始 io_mode ("stdio"/"file"; 空=按 standard* 推导)
+    std::string problemTypeCliJudge;  // 原始 problem_type (自交互题等 CDF 无对应 TaskType 时往返保留)
     std::string spjCode;              // spj 源码 (评测期编译的 SPJ)
     bool hasFloatTol = false;         // 导出了 floatAbsTol/floatRelTol
     double floatAbsTol = 0.0;
@@ -161,6 +162,7 @@ inline CdfTask parseTask(const json& j) {
     task.specialJudge = j.value("specialJudge", "");
     task.compareModeCliJudge = j.value("compareModeCliJudge", "");
     task.ioModeCliJudge = j.value("ioModeCliJudge", "");
+    task.problemTypeCliJudge = j.value("problemTypeCliJudge", "");
     task.spjCode = j.value("spjCode", "");
     if (j.contains("floatAbsTol") && j.contains("floatRelTol") &&
         j["floatAbsTol"].is_number() && j["floatRelTol"].is_number()) {
@@ -251,6 +253,8 @@ inline std::string taskTypeToCliJudge(int type) {
         case 2: return "interaction";
         case 3: return "communication";
         case 4: return "communication_exec";
+        // 非标准扩展: CDF 规范无自交互题类型, 读到 5 时按 CliJudge 语义处理
+        case 5: return "self_interaction";
         default: return "traditional";
     }
 }
@@ -261,6 +265,9 @@ inline int cliJudgeToTaskType(const std::string& type) {
     if (type == "interaction") return 2;
     if (type == "communication") return 3;
     if (type == "communication_exec") return 4;
+    // 自交互题在 CDF 中无对应类型: 导出为 interaction, 精确类型另存
+    // problemTypeCliJudge 供本工具往返还原
+    if (type == "self_interaction") return 2;
     return 0;
 }
 
@@ -292,6 +299,7 @@ inline json taskToJson(const CdfTask& task) {
     j["specialJudge"] = task.specialJudge;
     if (!task.compareModeCliJudge.empty()) j["compareModeCliJudge"] = task.compareModeCliJudge;
     if (!task.ioModeCliJudge.empty()) j["ioModeCliJudge"] = task.ioModeCliJudge;
+    if (!task.problemTypeCliJudge.empty()) j["problemTypeCliJudge"] = task.problemTypeCliJudge;
     if (!task.spjCode.empty()) j["spjCode"] = task.spjCode;
     if (task.hasFloatTol) {
         j["floatAbsTol"] = task.floatAbsTol;

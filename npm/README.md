@@ -52,7 +52,40 @@ With a temporary working directory, data written by the program is captured thro
 | `maxProcesses` | number | `1` | Maximum processes in the job |
 | `outputLimitBytes` | number | `0` | Per-file output limit (`0` = unlimited) |
 | `trusted` | boolean | `false` | Relax isolation; only for trusted tools (compilers, special judges) |
+| `interactor` | object | — | Interaction / communication tasks: peer process whose stdio is wired to `exe` |
+| `selfInteraction` | object | — | Self-interaction tasks: run `exe` twice with inter-connected stdio |
+| `checker` | object | — | Checker run after the main program finishes (exit code `0` = accepted) |
 | `encoding` | `'utf8'` \| `'buffer'` | `'utf8'` | Encoding of returned `stdout` / `stderr` |
+
+### Interaction, self-interaction and checker
+
+`interactor`, `selfInteraction` and `checker` accept the same per-process options as
+the top level (`exe` / `args` / `env` / `timeLimitMs` / `memoryLimitMB` / `maxProcesses` /
+`trusted`); unset limits inherit the top-level values.
+
+```js
+// Interaction / communication: exe.stdout -> interactor.stdin, interactor.stdout -> exe.stdin
+kernel.run({ exe: 'program.exe', interactor: { exe: 'interactor.exe', args: ['1.in'] } });
+
+// Self-interaction: the same exe runs twice; roles are distinguished by args/env
+kernel.run({
+  exe: 'program.exe',
+  selfInteraction: { args0: ['0'], args1: ['1'], env0: { ROLE: '0' }, env1: { ROLE: '1' } }
+});
+
+// Constructive task: run the program, then verify its output file with a checker
+kernel.run({ exe: 'program.exe', checker: { exe: 'checker.exe', args: ['answer/1.out'] } });
+```
+
+- In pair mode the two processes are wired by pipes; `stdin` is ignored and the
+  program's `stdout` is not captured (it goes to the peer). Top-level fields describe
+  the first process (`exe`), the second one is reported in `peer` (`pairMode` is
+  `'interactor'` or `'selfInteraction'`).
+- `checker` runs only when the main sandbox did not fail (`ok === true`), with an empty
+  stdin, in the same `cwd`. Exit code `0` means accepted, anything else is a rejection;
+  the kernel just reports the result (`checker.exitCode`), scoring is up to the caller.
+  Checkers default to `trusted: true`.
+
 
 ### Result
 
@@ -66,6 +99,8 @@ With a temporary working directory, data written by the program is captured thro
 | `timeMs`, `memoryKB` | Measured time and peak memory |
 | `stdout`, `stderr` | Captured output (max 16 MB per stream) |
 | `stdoutTruncated`, `stderrTruncated` | Whether the 16 MB capture cap was hit |
+| `pairMode`, `peer` | Present in pair mode: mode name and the result of the second process |
+| `checker` | Present when `checker` was requested: its result (`exitCode`, `signal`, `stdout`, ...) |
 
 `run()` is synchronous; `runAsync()` returns a Promise with the same result.
 

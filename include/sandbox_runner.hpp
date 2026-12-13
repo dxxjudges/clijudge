@@ -2308,4 +2308,162 @@ inline SandboxResult sandbox_run(
 
 #endif // _WIN32
 
+// ══════════════════════════════════════════════════════════════
+// 双进程互连运行（交互题 / 自交互题 / 通信题）—— 双平台共用
+//
+// 语义: A.stdout → B.stdin, B.stdout → A.stdin；两侧各自独立沙箱
+// （时限/内存/进程数/可信级别可分别指定）。
+// 一方结束后父进程立刻关闭自己持有的该侧管道端副本，使对端读到 EOF，
+// 避免双方互相等待而死锁（谁先结束谁先断开）。
+//
+// stderr 与 meta 落盘到 resultDir（缺省 = workDir），文件名固定为
+// pair_a_stderr.txt / pair_b_stderr.txt / pair_a_meta.json / pair_b_meta.json；
+// stdout 已接入管道，不单独落盘（需要选手标准输出的题型用单进程 sandbox_run）。
+//
+// 注意: untrusted 侧不要设置 trusted=true；interactor/grader 需要在工作目录
+// 写结果文件或启动对端进程时，把该侧 spec.trusted 置为 true。
+// ══════════════════════════════════════════════════════════════
+#include <chrono>
+#include <future>
+#include <thread>
+#include <filesystem>
+
+namespace clijudge {
+
+// 单侧运行配置（两侧同一结构，便于自交互题复用同一可执行文件）
+struct SandboxPairSpec {
+    std::string exe;                        // 可执行文件
+    std::vector<std::string> args;          // 参数
+    std::vector<std::string> extraEnv;      // 追加环境变量 "K=V"
+    int timeLimitMs = 2000;                 // 时限 (含宽限的杀进程时限)
+    int memoryLimitMB = 256;                // 内存上限
+    int maxProcesses = 1;                   // 进程树上限 (可信侧需放开)
+    bool trusted = false;                   // 可信运行 (交互器/grader)
+};
+
+struct SandboxPairResult {
+    SandboxResult a = { 0, 0, 0, "null", false };
+    SandboxResult b = { 0, 0, 0, "null", false };
+    std::string aStderrPath;
+    std::string bStderrPath;
+    std::string aMetaPath;
+    std::string bMetaPath;
+    std::string error;   // 非空 = 管道创建/准备失败 (两侧均未运行)
+};
+
+inline SandboxPairResult sandbox_run_pair(
+    const SandboxPairSpec& a,
+    const SandboxPairSpec& b,
+    const std::string& workDir,
+    const std::string& resultDir = "",
+    size_t outputLimitBytes = 0
+) {
+    SandboxPairResult pr;
+    std::error_code ec;
+    std::filesystem::create_directories(workDir, ec);
+    const std::string rdir = resultDir.empty() ? workDir : resultDir;
+    std::filesystem::create_directories(rdir, ec);
+
+    pr.aStderrPath = (std::filesystem::path(rdir) / "pair_a_stderr.txt").string();
+    pr.bStderrPath = (std::filesystem::path(rdir) / "pair_b_stderr.txt").string();
+    pr.aMetaPath = (std::filesystem::path(rdir) / "pair_a_meta.json").string();
+    pr.bMetaPath = (std::filesystem::path(rdir) / "pair_b_meta.json").string();
+    std::remove(pr.aMetaPath.c_str());
+    std::remove(pr.bMetaPath.c_str());
+
+    SandboxStdio aIo;
+    aIo.inherit = false;
+    aIo.stderrPath = pr.aStderrPath;
+    SandboxStdio bIo;
+    bIo.inherit = false;
+    bIo.stderrPath = pr.bStderrPath;
+
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES saN = {};
+    saN.nLength = sizeof(saN);
+    saN.bInheritHandle = FALSE;  // 只在各自 spawn 窗口内临时开启所需端
+    HANDLE a2bR = NULL, a2bW = NULL, b2aR = NULL, b2aW = NULL;
+    if (!CreatePipe(&a2bR, &a2bW, &saN, 0) || !CreatePipe(&b2aR, &b2aW, &saN, 0)) {
+        // 任一管道失败: 关闭已创建的句柄，避免泄漏
+        if (a2bR) CloseHandle(a2bR);
+        if (a2bW) CloseHandle(a2bW);
+        if (b2aR) CloseHandle(b2aR);
+        if (b2aW) CloseHandle(b2aW);
+        pr.error = "System Error: pipe creation failed";
+        return pr;
+    }
+    aIo.hStdout = a2bW;   // A 写 → B 读
+    bIo.hStdin = a2bR;
+    bIo.hStdout = b2aW;   // B 写 → A 读
+    aIo.hStdin = b2aR;
+    // 关闭 A 侧持有的管道端 (A 结束后调用, 让 B 读到 EOF)
+    auto closeA = [&]() {
+        if (a2bW) { CloseHandle(a2bW); a2bW = NULL; }
+        if (b2aR) { CloseHandle(b2aR); b2aR = NULL; }
+    };
+    // 关闭 B 侧持有的管道端 (B 结束后调用, 让 A 读到 EOF)
+    auto closeB = [&]() {
+        if (a2bR) { CloseHandle(a2bR); a2bR = NULL; }
+        if (b2aW) { CloseHandle(b2aW); b2aW = NULL; }
+    };
+#else
+    int a2b[2] = { -1, -1 }, b2a[2] = { -1, -1 };
+    if (pipe(a2b) != 0 || pipe(b2a) != 0) {
+        if (a2b[0] >= 0) ::close(a2b[0]);
+        if (a2b[1] >= 0) ::close(a2b[1]);
+        if (b2a[0] >= 0) ::close(b2a[0]);
+        if (b2a[1] >= 0) ::close(b2a[1]);
+        pr.error = "System Error: pipe creation failed";
+        return pr;
+    }
+    aIo.fdStdout = a2b[1];   // A 写 → B 读
+    bIo.fdStdin = a2b[0];
+    bIo.fdStdout = b2a[1];   // B 写 → A 读
+    aIo.fdStdin = b2a[0];
+    auto closeA = [&]() {
+        if (a2b[1] >= 0) { ::close(a2b[1]); a2b[1] = -1; }
+        if (b2a[0] >= 0) { ::close(b2a[0]); b2a[0] = -1; }
+    };
+    auto closeB = [&]() {
+        if (a2b[0] >= 0) { ::close(a2b[0]); a2b[0] = -1; }
+        if (b2a[1] >= 0) { ::close(b2a[1]); b2a[1] = -1; }
+    };
+#endif
+    auto closeAll = [&]() { closeA(); closeB(); };
+
+    auto futA = std::async(std::launch::async, [&]() {
+        return sandbox_run((unsigned int)a.timeLimitMs, (size_t)a.memoryLimitMB,
+                           (unsigned int)a.maxProcesses, pr.aMetaPath.c_str(),
+                           a.exe.c_str(), a.args, false, &aIo, workDir,
+                           a.extraEnv, outputLimitBytes, a.trusted);
+    });
+    auto futB = std::async(std::launch::async, [&]() {
+        return sandbox_run((unsigned int)b.timeLimitMs, (size_t)b.memoryLimitMB,
+                           (unsigned int)b.maxProcesses, pr.bMetaPath.c_str(),
+                           b.exe.c_str(), b.args, false, &bIo, workDir,
+                           b.extraEnv, outputLimitBytes, b.trusted);
+    });
+
+    // 轮询: 一方结束后立刻关闭其父进程端副本 (否则对端等不到 EOF)
+    bool aDone = false, bDone = false;
+    while (!aDone || !bDone) {
+        if (!aDone && futA.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            aDone = true;
+            closeA();
+        }
+        if (!bDone && futB.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            bDone = true;
+            closeB();
+        }
+        if (!aDone || !bDone)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    pr.a = futA.get();
+    pr.b = futB.get();
+    closeAll();
+    return pr;
+}
+
+} // namespace clijudge
+
 #endif // CLIJUDGE_SANDBOX_RUNNER_HPP
