@@ -395,6 +395,7 @@ jobs:
         run: |
           chmod +x npm/prebuilds/linux/*.bin npm/prebuilds/linux-arm64/*.bin npm/prebuilds/android-arm64/*.bin
           cp LICENSE npm/LICENSE
+          cp THIRD_PARTY_NOTICES.md npm/THIRD_PARTY_NOTICES.md
           ls -lR npm/prebuilds
 
       - name: Setup Node.js

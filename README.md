@@ -145,3 +145,6 @@ clijudge.exe contest create "比赛标题" "2026-01-01 10:00:00" "2026-01-01 12:
 ## 许可证
 
 MIT License
+
+第三方组件（nlohmann/json、miniz）的版权与许可声明见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；Release 附件与 npm 包随附该文件。

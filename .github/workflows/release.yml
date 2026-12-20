@@ -265,6 +265,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Stage license notices
+        if: steps.check.outputs.is_release == 'true'
+        run: |
+          cp LICENSE dist/clijudge-LICENSE.txt
+          cp THIRD_PARTY_NOTICES.md dist/clijudge-THIRD_PARTY_NOTICES.md
       
       - name: Create Release
         if: steps.check.outputs.is_release == 'true'
@@ -279,5 +285,7 @@ jobs:
             dist/clijudge-windows-arm64.exe
             dist/clijudge-linux-arm64.bin
             dist/clijudge-android-arm64.bin
+            dist/clijudge-LICENSE.txt
+            dist/clijudge-THIRD_PARTY_NOTICES.md
           draft: false
           prerelease: false
