@@ -62,20 +62,24 @@ P3=$(echo "$OUT" | sed -n 's/.*ID: \([0-9]*\).*/\1/p' | head -1)
 run problem testdata "$P3" create "$W/in.txt" "$W/out.txt" 3000 64 50
 cat > "$W/mle.cpp" <<'EOF'
 #include <cstdio>
-#include <cstring>
 #include <cstdlib>
 #include <unistd.h>
 int main(){
-  // 逐 MB 触页并短暂停住驻留：macOS 内存口径靠 5ms 轮询采样，
-  // 只要程序把内存"持有"住，64MB 限制下必被判定 MEMORY_LIMIT
+  // 注意: 必须真的"用到"这些内存，否则 clang -O2 会把 malloc/memset 整段消除
+  // （死存储消除），于是进程内存始终只有 1MB 左右，永远触发不了 MLE。
+  static char* keep[512];
+  volatile unsigned char sink = 0;
+  int n = 0;
   for (int i = 0; i < 256; i++) {
     char* p = (char*)malloc(1 << 20);
     if (!p) break;
-    memset(p, i & 0xff, 1 << 20);
+    for (int j = 0; j < (1 << 20); j += 4096) p[j] = (char)(i + j);  // 触页
+    sink ^= (unsigned char)p[i & 1023];                             // 读取，阻止优化
+    keep[n++] = p;
     usleep(5000);
   }
   sleep(1);
-  printf("3\n");
+  printf("%d\n", (int)sink);
   return 0;
 }
 EOF
@@ -228,15 +232,20 @@ if [ "$fail" -ne 0 ]; then
 #include <unistd.h>
 #include <sys/resource.h>
 int main(void) {
+  static char* keep[256];
+  volatile unsigned char sink = 0;
+  int n = 0;
   for (int i = 0; i < 128; i++) {
     char* p = (char*)malloc(1 << 20);
     if (!p) { printf("alloc-fail at %d\n", i); break; }
-    memset(p, 1, 1 << 20);
+    for (int j = 0; j < (1 << 20); j += 4096) p[j] = (char)(i + j);
+    sink ^= (unsigned char)p[i & 1023];
+    keep[n++] = p;
   }
   sleep(3);
   struct rusage ru; memset(&ru, 0, sizeof(ru));
   getrusage(RUSAGE_SELF, &ru);
-  printf("hog_maxrss_mb=%ld\n", (long)(ru.ru_maxrss / (1024 * 1024)));
+  printf("hog_maxrss_mb=%ld sink=%d\n", (long)(ru.ru_maxrss / (1024 * 1024)), (int)sink);
   return 0;
 }
 HOGEOF
@@ -271,8 +280,7 @@ int main(void) {
   waitpid(pid, &st, 0);
   struct rusage ru; memset(&ru, 0, sizeof(ru));
   getrusage(RUSAGE_CHILDREN, &ru);
-  printf("children_maxrss=%ld unit_bytes=%s\n", (long)ru.ru_maxrss,
-         sizeof(long) == 8 ? "?" : "?");
+  printf("children_maxrss_mb=%ld\n", (long)(ru.ru_maxrss / (1024 * 1024)));
   return 0;
 }
 PROBEEOF
