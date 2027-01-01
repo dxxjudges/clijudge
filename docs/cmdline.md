@@ -32,6 +32,13 @@ data/
 
 旧版平铺在 `data/` 根下的文件会在启动时自动迁移到对应子目录（幂等）。
 
+沙箱相关环境变量：
+
+| 变量 | 作用 |
+|------|------|
+| `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1` | 允许在拿不到达标隔离时降级运行（Linux 无 user namespace / macOS 无 Seatbelt），默认 fail-closed 直接报 `SANDBOX_ERROR` |
+| `CLIJUDGE_SANDBOX_DEBUG=<文件路径>` | 把沙箱失败点追加写入该文件（`sbx-FAIL site=... errno=...`），便于排查 Linux/macOS 上的沙箱问题 |
+
 ### 退出码
 
 | 退出码 | 含义 |
@@ -71,7 +78,7 @@ data/
 - 仅 `answers_only` 题型接受**目录**或 **`.zip`** 提交（逐文件比对同名答案）。
 - `interaction` / `self_interaction` / `communication_exec` 也可直接提交已编译的可执行文件（免编译）。
 - 编译器本身在可信模式下运行，超时上限 `judge.compile_time_limit_ms`（默认 10000ms）；选手代码在沙箱中执行。
-- 沙箱：Windows 使用 Job Object + 受限令牌；Linux 使用 user/mount/pid/net/uts/ipc 命名空间 + seccomp 系统调用过滤 + 只读根文件系统 + 环境变量白名单 + 子进程数上限（超出后 SIGKILL 击杀）。
+- 沙箱：Windows 使用 Job Object + 受限令牌；Linux 使用 user/mount/pid/net/uts/ipc 命名空间 + seccomp 系统调用过滤 + 只读根文件系统 + 环境变量白名单 + 子进程数上限（超出后 SIGKILL 击杀）；macOS 使用 Seatbelt（读对齐只读根、写仅限工作目录与 TMPDIR、封网、`maxProcesses=1` 时拒绝 fork、`process-exec` 仅自身）+ `RLIMIT_CPU/STACK/FSIZE/CORE` + 5ms 轮询（内存按单进程采样，口径为 `phys_footprint`/`pti_resident_size` 取大）。
 
 #### 自定义语言（`judge.custom_languages`）
 

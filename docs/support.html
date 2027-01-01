@@ -343,7 +343,7 @@ clijudge.exe problem import problem_1.json</code></pre>
           </li>
           <li>
             <strong>沙箱执行失败</strong>
-            Windows 下尝试以管理员身份运行，或检查 Windows 安全设置；Linux 下无需 root，评测前会自动做环境能力预检并在加固系统（如 Ubuntu 24.04）降级，若仍失败请到 GitHub Issues 反馈并附系统版本。
+            Windows 下尝试以管理员身份运行，或检查 Windows 安全设置；Linux 下无需 root，评测前会自动做环境能力预检并在加固系统（如 Ubuntu 24.04）降级；macOS 下需要 Xcode Command Line Tools，沙箱是 fail-closed——Seatbelt 装不上时直接拒跑，可查看 <code>CLIJUDGE_SANDBOX_DEBUG</code> 指向日志里的 <code>sbx-FAIL</code> 行，受限环境可设 <code>CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1</code> 降级为仅资源限制。若仍失败请到 GitHub Issues 反馈并附系统版本。
           </li>
           <li>
             <strong>找不到编译器</strong>
@@ -438,7 +438,7 @@ clijudge.exe problem import problem_1.json</code></pre>
     'windows-arm64': { file: 'clijudge-windows-arm64.exe', label: 'Windows ARM64', note: '适用于 Windows on ARM（ARM64），下载后直接运行。' },
     'linux-x64':     { file: 'clijudge-linux.bin',         label: 'Linux x64',     note: '适用于 glibc x64；下载后 mv clijudge-linux.bin clijudge && chmod +x clijudge。' },
     'linux-arm64':   { file: 'clijudge-linux-arm64.bin',   label: 'Linux ARM64',   note: '适用于 glibc ARM64；下载后 mv clijudge-linux-arm64.bin clijudge && chmod +x clijudge。' },
-    'macos-x64':     { file: 'clijudge-macos.bin',         label: 'macOS x64',     note: '适用于 macOS 11+（Intel）；下载后 mv clijudge-macos.bin clijudge && chmod +x clijudge。' },
+    'macos-x64':     { file: 'clijudge-macos.bin',         label: 'macOS x64',     note: '适用于 macOS 11+（Intel）；下载后 mv clijudge-macos.bin clijudge && chmod +x clijudge。若 Release 未提供该架构，请从源码编译。' },
     'macos-arm64':   { file: 'clijudge-macos-arm64.bin',   label: 'macOS ARM64',   note: '适用于 macOS 11+（Apple Silicon）；下载后 mv clijudge-macos-arm64.bin clijudge && chmod +x clijudge。' },
     'android-arm64': { file: 'clijudge-android-arm64.bin', label: 'Android ARM64', note: '适用于 Android Termux（arm64）；下载后 chmod +x 运行。' }
   };

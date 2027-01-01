@@ -9,7 +9,7 @@
 - **题目管理**: 创建、编辑、删除、导入导出题目；子任务计分、浮点容差、Special Judge 与交互题（interactor / grader）
 - **测试点生成器**: 题目可附带生成器（源码内嵌或外部可执行文件），每次评测前按测试点编号运行，写入 `data.in`/`data.out` 作为该测试点的评测数据
 - **比赛管理**: 创建比赛、管理比赛题目；LemonLime CDF 导入导出、排行榜与 HTML 比赛报告
-- **提交评测**: 三平台沙箱安全执行代码（Windows：Job Object + 受限令牌 + Low IL；Linux：namespaces + seccomp + RLIMIT；macOS：Seatbelt/SBPL + RLIMIT + 轮询；受限环境自动降级）
+- **提交评测**: 三平台沙箱安全执行代码（Windows：Job Object + 受限令牌 + Low IL；Linux：namespaces + seccomp + RLIMIT；macOS：Seatbelt/SBPL 读写与网络限制 + RLIMIT + 5ms 轮询；受限环境自动降级）
 - **多语言评测**: 内置 C / C++ / Python / Java / JavaScript，`custom_languages` 可注册任意扩展名
 - **显示语言**: `.cjl` 语言包，`displaylang` 联网切换
 - **数据存储**: JSON格式存储，方便导入导出
@@ -147,7 +147,9 @@ clijudge.exe contest create "比赛标题" "2026-01-01 10:00:00" "2026-01-01 12:
 - 判题运行环境需 `g++`/`gcc`（编译选手代码；Termux 安装 `clang` 包后自带 g++ 软链接；macOS 的 `g++` 是 clang++ 的别名）
 - Android 上用户命名空间可能被系统限制，沙箱自动降级为 seccomp + RLIMIT
 - Android 上沙箱会剥离 `LD_PRELOAD`（termux-exec 不生效），自定义语言脚本的 shebang 需使用 `$PREFIX` 下的绝对路径（如 `#!/data/data/com.termux/files/usr/bin/bash`）
-- macOS 上沙箱由 Seatbelt（SBPL 能力限制）+ setrlimit/轮询（资源限制）组成：默认封网、限制越界写入与创建进程；内存口径为单进程 `phys_footprint`（与 Windows/Linux 的整树口径略有差异）。宿主已被上游沙箱包裹等导致 Seatbelt 不可用时默认拒跑（fail-closed），受限环境可设 `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1` 降级为仅资源限制。需要大量额外权限的运行时（如 JVM）建议在题目中改用 `trusted` 或自定义语言
+- macOS 上沙箱由 Seatbelt（SBPL）与轮询组成，语义与 Linux 的「只读根 + 可写工作目录」一致：读全放行、写仅限 workingDir 与 TMPDIR、`deny network*` 封网、`process-exec` 仅允许程序自身、`maxProcesses=1` 时拒绝 `process-fork`（线程不受限）。资源侧用 `RLIMIT_CPU/STACK/FSIZE/CORE` 兜底 + 5ms 轮询判内存与进程数；内存口径为单进程（`phys_footprint` 与 `pti_resident_size` 取大），与 Windows/Linux 的整树口径略有差异，属于采样判定
+- 宿主已被上游沙箱包裹等导致 Seatbelt 不可用时默认拒跑（fail-closed），受限环境可设 `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1` 降级为仅资源限制。需要大量额外权限的运行时（如 JVM）建议在题目中改用 `trusted` 或自定义语言
+- macOS 预编译产物按构建 runner 的架构产出（Apple Silicon 为 `clijudge-macos-arm64.bin`，Intel 为 `clijudge-macos.bin`）；源码编译见上文，`tests/smoke_macos.sh` 可自检本机沙箱行为
 
 ## 许可证
 

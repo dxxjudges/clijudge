@@ -37,6 +37,9 @@ npm 包内置 7 个平台的二进制，`npm install` 不需要编译器、不�
 | Android arm64 | `prebuilds/android-arm64/dxx-judge-kernel-android-arm64.bin` |
 
 > macOS 二进制链接系统 libSystem，无需额外依赖；从 macOS 11 起可直接运行。
+> CI 用单个 `macos-latest` runner 构建，产物随 runner 架构落在 `prebuilds/macos`（Intel）
+> 或 `prebuilds/macos-arm64`（Apple Silicon）；`index.js` 在原生架构缺失时回退另一架构
+> （Apple Silicon 可经 Rosetta 2 运行 x64）。
 
 二进制是静态链接的，拷到别的机器上也能直接跑；对任何语言都只暴露"stdin 进 JSON、stdout 出 JSON"
 这一种协议，Python、Go、PHP、Java 都能调用。
@@ -47,7 +50,16 @@ npm 包内置 7 个平台的二进制，`npm install` 不需要编译器、不�
 | --- | --- |
 | Windows | Job Object（KILL_ON_JOB_CLOSE、禁 BREAKAWAY、进程数与内存上限）+ 受限令牌（LUA + WRITE_RESTRICTED，剥离调试/模拟等高危特权）+ 工作目录降为 Low 完整性级别 |
 | Linux / Android | 命名空间阶梯（user/mnt/pid/net/ipc/uts）→ 只读根 + 可写工作目录 → seccomp 拦截危险系统调用 → cgroup v2 内存/进程限额 → `RLIMIT_*` 兜底 |
-| macOS | Seatbelt（`sandbox_init` + SBPL）：`(deny default)` 起点，只放行系统只读路径、工作/临时目录与程序自身；默认封网、拒绝越界写入、`maxProcesses: 1` 时拒绝 `process-fork`。资源侧用 `RLIMIT_CPU/DATA/STACK/FSIZE/CORE` 兜底 + `proc_pid_rusage` / `proc_listpids` 轮询判内存与进程数 |
+| macOS | Seatbelt（`sandbox_init` + SBPL），语义对齐 Linux 的只读根：**读全放行**，写入仅限工作目录与 TMPDIR，`deny network*` 封网，`process-exec` 仅允许程序自身，`maxProcesses: 1` 时拒绝 `process-fork`（线程不受限）。资源侧用 `RLIMIT_CPU/STACK/FSIZE/CORE` 兜底 + 5ms 轮询（`proc_pid_rusage` 的 `phys_footprint` 与 `proc_pidinfo` 的 `pti_resident_size` 取大；`proc_listpids` 计进程数） |
+
+> macOS 为什么不采用 `(deny default)` + 逐路径读白名单：这类 profile 会连运行时启动所需的
+> 非路径能力（`mach-lookup`、`ipc-posix-shm`）一并拦掉，进程在 exec 之后会**静默 SIGABRT**
+> （stdout/stderr 全空，无法诊断）。判题真正需要的"不改系统、不联网、不乱起进程"由写白名单 +
+> `deny network*` + fork 限制覆盖，与 Linux 的只读根语义一致。
+>
+> 另外 macOS 不设 `RLIMIT_AS`/`RLIMIT_DATA`：前者会被 dyld 共享缓存的巨大虚拟地址空间撑爆，
+> 后者基线占用几乎吃掉额度（实测 64MB 限额下程序首次 `malloc` 即失败）。因此内存上限是
+> **轮询采样判定**，口径为单进程，与 Windows/Linux 的整树精确峰值略有差异。
 
 不可信程序（`trusted: false`）在 Linux 上是 **fail-closed**：拿不到达标的隔离（没有可用命名空间、
 只读根没建起来）就直接回 `SANDBOX_ERROR` 拒绝运行，而不是悄悄降级成"裸跑"。受限环境
@@ -224,16 +236,23 @@ const accepted = r.checker.exitCode === 0;
 - 时间限制按 wall time 计（包含调度与 I/O 等待），不是纯 CPU 时间。
 - 内存读数是**峰值**：Windows 优先取整个 Job 树的 `PeakJobMemoryUsed`，Linux 优先取 cgroup v2 的
   `memory.peak`；拿不到整树口径时退回主进程 `VmHWM`，此时数值只代表主进程。
-- 进程数限制为 1 时，Linux 侧直接由 seccomp 拒绝创建新进程；需要多线程/多进程的程序请显式调大。
+- 进程数限制为 1 时，Linux 侧由 seccomp 拒绝创建新进程、macOS 侧由 SBPL 拒绝 `process-fork`
+  （线程不受限）；需要多进程的程序请显式调大。
 - `maxProcesses` 上限 4096，`memoryLimitMB` 上限 1048576，`timeLimitMs` 上限 24 小时，超出会被钳制。
 
 **平台**
 
 - Windows 会把工作目录（`cwd` 或自动临时目录）的完整性标签降为 Low：**不要把 `cwd` 指向系统目录
   或存放个人文件的目录**，否则这些文件的读写行为会受影响。
-- Windows 没有挂载命名空间，文件映射靠复制 + 只读属性实现；Linux 用 bind mount + remount ro。
+- Windows 没有挂载命名空间，文件映射靠复制 + 只读属性实现；Linux 用 bind mount + remount ro；
+  macOS 用指向主机原件的符号链接，写保护由 Seatbelt 的写白名单保证。
 - Linux 不可信运行是 fail-closed：容器里没有 user namespace 时会直接 `SANDBOX_ERROR`，
   需要显式设置 `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1` 才允许降级。
+- macOS 不可信运行同样是 fail-closed：Seatbelt 装不上（例如 kernel 进程本身已被上游沙箱包裹、
+  或缺少 Xcode Command Line Tools）时直接 `SANDBOX_ERROR`；设 `CLIJUDGE_SANDBOX_DEBUG=<文件>`
+  可拿到 `sbx-FAIL site=... errno=...` 失败点，受限环境再用 `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1` 降级。
+- macOS 的内存上限是 5ms 轮询采样（单进程口径，`phys_footprint` 与 `pti_resident_size` 取大）：
+  瞬时内存尖峰可能漏判，`memoryLimitMB` 卡得很紧时建议留余量；时间限制仍以墙钟准时击杀。
 - Linux 无 root 且 cgroup 未委派时，内存/进程限额退化为 `RLIMIT_*` + 轮询口径，峰值读数同步退化。
 - 不支持 Windows GUI 子系统程序（没有窗口与桌面，只有控制台）。
 
@@ -255,7 +274,7 @@ const accepted = r.checker.exitCode === 0;
 3. 子进程只继承最小环境白名单，`process.env` 里的密钥不会泄露；但显式传入的 `env` 会被子进程看到。
 4. 生产环境建议再套一层容器/低权限用户，把 kernel 当作"第二道防线"而不是唯一防线。
 5. Linux 上优先保证 user namespace 可用；确实不可用时，明确接受 `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1`
-   带来的隔离降级风险。
+   带来的隔离降级风险。macOS 同理：Seatbelt 不可用时默认拒跑，降级需显式开关。
 
 ---
 

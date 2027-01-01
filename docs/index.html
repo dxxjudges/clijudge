@@ -405,7 +405,7 @@
     <div class="sec-head reveal">
       <span class="tag">Security</span>
       <h2>纵深防御的安全沙箱</h2>
-      <p>基于 Windows 原生 Job Objects 与 Linux namespaces/cgroups 构建的多层隔离，让不可信代码在受控环境中运行。</p>
+      <p>基于 Windows 原生 Job Objects、Linux namespaces/cgroups 与 macOS Seatbelt 构建的多层隔离，让不可信代码在受控环境中运行。</p>
     </div>
     <div class="spotlight reveal">
       <div class="grid g3">
@@ -613,7 +613,11 @@ mkdir build && cd build && cmake .. && cmake --build .
       </details>
       <details>
         <summary>沙箱是如何工作的？</summary>
-        <p>三平台多层隔离：Windows 为 Job Object + 受限令牌 + Low IL；Linux 为 namespaces + seccomp + 只读根文件系统 + RLIMIT；macOS 为 Seatbelt（SBPL 能力限制）+ RLIMIT 与轮询。评测前进行环境能力预检，在限制非特权 user namespace 的加固系统（如 Ubuntu 24.04）自动降级，仍保留 seccomp 与资源限制；SPJ / 生成器 / grader 以可信（放宽隔离）模式运行并保留时限。</p>
+        <p>三平台多层隔离：Windows 为 Job Object + 受限令牌 + Low IL；Linux 为 namespaces + seccomp + 只读根文件系统 + RLIMIT；macOS 为 Seatbelt（SBPL：读对齐只读根、写仅限工作目录、封网、限制 fork 与 exec）+ RLIMIT 与 5ms 轮询。评测前进行环境能力预检，在限制非特权 user namespace 的加固系统（如 Ubuntu 24.04）自动降级，仍保留 seccomp 与资源限制；SPJ / 生成器 / grader 以可信（放宽隔离）模式运行并保留时限。</p>
+      </details>
+      <details>
+        <summary>macOS 上判题报 SE（沙箱错误）怎么办？</summary>
+        <p>macOS 的沙箱是 fail-closed：Seatbelt 装不上（例如进程本身已被上游沙箱包裹）就拒绝运行不可信代码。先确认用系统自带/官方二进制（需要 Xcode Command Line Tools），并检查 <code>CLIJUDGE_SANDBOX_DEBUG</code> 指向的日志里的 <code>sbx-FAIL</code> 行；确实受限的环境可设 <code>CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1</code> 降级为仅资源限制。另需注意 macOS 的内存上限是 5ms 轮询采样（单进程口径），瞬时尖峰可能漏判，内存卡得很紧的题目建议留出余量。</p>
       </details>
     </div>
   </div>
@@ -675,7 +679,7 @@ mkdir build && cd build && cmake .. && cmake --build .
     'windows-arm64': { file: 'clijudge-windows-arm64.exe', label: 'Windows ARM64', note: '适用于 Windows on ARM（ARM64），下载后直接运行。' },
     'linux-x64':     { file: 'clijudge-linux.bin',         label: 'Linux x64',     note: '适用于 glibc x64；下载后 mv clijudge-linux.bin clijudge && chmod +x clijudge。' },
     'linux-arm64':   { file: 'clijudge-linux-arm64.bin',   label: 'Linux ARM64',   note: '适用于 glibc ARM64；下载后 mv clijudge-linux-arm64.bin clijudge && chmod +x clijudge。' },
-    'macos-x64':     { file: 'clijudge-macos.bin',         label: 'macOS x64',     note: '适用于 macOS 11+（Intel）；下载后 mv clijudge-macos.bin clijudge && chmod +x clijudge。' },
+    'macos-x64':     { file: 'clijudge-macos.bin',         label: 'macOS x64',     note: '适用于 macOS 11+（Intel）；下载后 mv clijudge-macos.bin clijudge && chmod +x clijudge。若 Release 未提供该架构，请从源码编译。' },
     'macos-arm64':   { file: 'clijudge-macos-arm64.bin',   label: 'macOS ARM64',   note: '适用于 macOS 11+（Apple Silicon）；下载后 mv clijudge-macos-arm64.bin clijudge && chmod +x clijudge。' },
     'android-arm64': { file: 'clijudge-android-arm64.bin', label: 'Android ARM64', note: '适用于 Android Termux（arm64）；下载后 chmod +x 运行。' }
   };
