@@ -226,6 +226,7 @@ if [ "$fail" -ne 0 ]; then
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 int main(void) {
   for (int i = 0; i < 128; i++) {
     char* p = (char*)malloc(1 << 20);
@@ -233,6 +234,9 @@ int main(void) {
     memset(p, 1, 1 << 20);
   }
   sleep(3);
+  struct rusage ru; memset(&ru, 0, sizeof(ru));
+  getrusage(RUSAGE_SELF, &ru);
+  printf("hog_maxrss_mb=%ld\n", (long)(ru.ru_maxrss / (1024 * 1024)));
   return 0;
 }
 HOGEOF
@@ -241,22 +245,34 @@ HOGEOF
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <libproc.h>
 int main(void) {
   pid_t pid = fork();
   if (pid == 0) { execl("./hog", "hog", (char*)0); _exit(127); }
-  for (int i = 0; i < 6; i++) {
+  char cmd[128];
+  snprintf(cmd, sizeof(cmd), "ps -o rss= -p %d", (int)pid);
+  for (int i = 0; i < 4; i++) {
     usleep(300000);
     struct rusage_info_v2 ri; memset(&ri, 0, sizeof(ri));
     int r1 = proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t*)&ri);
     struct proc_taskinfo ti; memset(&ti, 0, sizeof(ti));
     int r2 = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti));
-    printf("iter=%d rusage_rc=%d footprint=%lluMB pidinfo_rc=%d rss=%lluMB\n",
+    char psrss[64] = { 0 };
+    FILE* pf = popen(cmd, "r");
+    if (pf) { if (!fgets(psrss, sizeof(psrss), pf)) psrss[0] = 0; pclose(pf); }
+    psrss[strcspn(psrss, "\r\n")] = 0;
+    printf("iter=%d rusage_rc=%d footprint=%lluMB pidinfo_rc=%d rss=%lluMB ps_rss_kb=%s\n",
            i, r1, (unsigned long long)(ri.ri_phys_footprint >> 20),
-           r2, (unsigned long long)(ti.pti_resident_size >> 20));
+           r2, (unsigned long long)(ti.pti_resident_size >> 20), psrss);
     fflush(stdout);
   }
-  waitpid(pid, 0, 0);
+  int st = 0;
+  waitpid(pid, &st, 0);
+  struct rusage ru; memset(&ru, 0, sizeof(ru));
+  getrusage(RUSAGE_CHILDREN, &ru);
+  printf("children_maxrss=%ld unit_bytes=%s\n", (long)ru.ru_maxrss,
+         sizeof(long) == 8 ? "?" : "?");
   return 0;
 }
 PROBEEOF
