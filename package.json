@@ -1,6 +1,6 @@
 {
   "name": "clijudge",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "CliJudge - lightweight command-line local judge: single binary, Windows/Linux/macOS sandboxed judging, LemonLime CDF, JSON storage",
   "keywords": [
     "judge",
