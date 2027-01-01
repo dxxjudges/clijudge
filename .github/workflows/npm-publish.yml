@@ -211,7 +211,7 @@ jobs:
   build-macos:
     needs: check
     if: needs.check.outputs.is_release == 'true'
-    runs-on: macos-13
+    runs-on: macos-latest
 
     steps:
       - name: Checkout
@@ -219,80 +219,42 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.ref }}
 
-      - name: Build
+      - name: Build clijudge and sandbox kernel
         run: |
           clang++ -std=c++17 -O2 -Wall -I include -o clijudge src/main.cpp
+          clang++ -std=c++17 -O2 -Wall -I include -o dxx-judge-kernel npm/kernel_main.cpp
 
       - name: Smoke test (Seatbelt + setrlimit)
         run: bash tests/smoke_macos.sh
 
-      - name: Rename for package
-        run: mv clijudge clijudge-macos.bin
+      - name: Smoke test kernel
+        run: |
+          echo '{"exe":"/bin/echo","args":["hi"],"timeLimitMs":1000}' \
+            | ./dxx-judge-kernel | grep -q '"ok":true'
+
+      # 单个 macos-latest 只给一种架构：按 runner 实际架构决定产物目录与文件名
+      - name: Arrange prebuild layout
+        run: |
+          case "$(uname -m)" in
+            arm64) DIR=macos-arm64; SUFFIX=-arm64 ;;
+            *)     DIR=macos; SUFFIX= ;;
+          esac
+          mkdir -p out/app/$DIR out/kernel/$DIR
+          mv clijudge "out/app/$DIR/clijudge-macos$SUFFIX.bin"
+          mv dxx-judge-kernel "out/kernel/$DIR/dxx-judge-kernel-macos$SUFFIX.bin"
+          ls -lR out
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: npm-prebuild-macos
-          path: clijudge-macos.bin
-
-      - name: Build sandbox kernel
-        run: |
-          clang++ -std=c++17 -O2 -Wall -I include -o dxx-judge-kernel-macos.bin npm/kernel_main.cpp
-          ls -l dxx-judge-kernel-macos.bin
-
-      - name: Smoke test kernel
-        run: |
-          echo '{"exe":"/bin/echo","args":["hi"],"timeLimitMs":1000}' \
-            | ./dxx-judge-kernel-macos.bin | grep -q '"ok":true'
+          path: out/app/
 
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v4
         with:
           name: npm-kernel-macos
-          path: dxx-judge-kernel-macos.bin
-
-  build-macos-arm64:
-    needs: check
-    if: needs.check.outputs.is_release == 'true'
-    runs-on: macos-14
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
-
-      - name: Build
-        run: |
-          clang++ -std=c++17 -O2 -Wall -I include -o clijudge src/main.cpp
-
-      - name: Smoke test (Seatbelt + setrlimit)
-        run: bash tests/smoke_macos.sh
-
-      - name: Rename for package
-        run: mv clijudge clijudge-macos-arm64.bin
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: npm-prebuild-macos-arm64
-          path: clijudge-macos-arm64.bin
-
-      - name: Build sandbox kernel
-        run: |
-          clang++ -std=c++17 -O2 -Wall -I include -o dxx-judge-kernel-macos-arm64.bin npm/kernel_main.cpp
-          ls -l dxx-judge-kernel-macos-arm64.bin
-
-      - name: Smoke test kernel
-        run: |
-          echo '{"exe":"/bin/echo","args":["hi"],"timeLimitMs":1000}' \
-            | ./dxx-judge-kernel-macos-arm64.bin | grep -q '"ok":true'
-
-      - name: Upload kernel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: npm-kernel-macos-arm64
-          path: dxx-judge-kernel-macos-arm64.bin
+          path: out/kernel/
 
   build-windows-arm64:
     needs: check
@@ -402,7 +364,7 @@ jobs:
           path: dxx-judge-kernel-android-arm64.bin
 
   publish:
-    needs: [check, build-windows, build-linux, build-windows-arm64, build-linux-arm64, build-android-arm64, build-macos, build-macos-arm64]
+    needs: [check, build-windows, build-linux, build-windows-arm64, build-linux-arm64, build-android-arm64, build-macos]
     if: needs.check.outputs.is_release == 'true'
     runs-on: ubuntu-latest
 
@@ -442,22 +404,16 @@ jobs:
           name: npm-prebuild-android-arm64
           path: prebuilds/android-arm64
 
-      - name: Download macOS x64 binary
+      - name: Download macOS binary
         uses: actions/download-artifact@v4
         with:
           name: npm-prebuild-macos
-          path: prebuilds/macos
-
-      - name: Download macOS ARM64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: npm-prebuild-macos-arm64
-          path: prebuilds/macos-arm64
+          path: prebuilds
 
       - name: Arrange prebuilds
         run: |
-          chmod +x prebuilds/linux/clijudge-linux.bin prebuilds/linux-arm64/clijudge-linux-arm64.bin prebuilds/android-arm64/clijudge-android-arm64.bin prebuilds/macos/clijudge-macos.bin prebuilds/macos-arm64/clijudge-macos-arm64.bin
-          ls -l prebuilds/windows prebuilds/linux prebuilds/windows-arm64 prebuilds/linux-arm64 prebuilds/android-arm64 prebuilds/macos prebuilds/macos-arm64
+          chmod +x prebuilds/linux/*.bin prebuilds/linux-arm64/*.bin prebuilds/android-arm64/*.bin prebuilds/macos*/*.bin
+          ls -l prebuilds/windows prebuilds/linux prebuilds/windows-arm64 prebuilds/linux-arm64 prebuilds/android-arm64 prebuilds/macos*
 
       - name: Download kernel Windows x64
         uses: actions/download-artifact@v4
@@ -489,21 +445,15 @@ jobs:
           name: npm-kernel-android-arm64
           path: npm/prebuilds/android-arm64
 
-      - name: Download kernel macOS x64
+      - name: Download kernel macOS
         uses: actions/download-artifact@v4
         with:
           name: npm-kernel-macos
-          path: npm/prebuilds/macos
-
-      - name: Download kernel macOS ARM64
-        uses: actions/download-artifact@v4
-        with:
-          name: npm-kernel-macos-arm64
-          path: npm/prebuilds/macos-arm64
+          path: npm/prebuilds
 
       - name: Arrange kernel prebuilds
         run: |
-          chmod +x npm/prebuilds/linux/*.bin npm/prebuilds/linux-arm64/*.bin npm/prebuilds/android-arm64/*.bin npm/prebuilds/macos/*.bin npm/prebuilds/macos-arm64/*.bin
+          chmod +x npm/prebuilds/linux/*.bin npm/prebuilds/linux-arm64/*.bin npm/prebuilds/android-arm64/*.bin npm/prebuilds/macos*/*.bin
           cp LICENSE npm/LICENSE
           cp THIRD_PARTY_NOTICES.md npm/THIRD_PARTY_NOTICES.md
           ls -lR npm/prebuilds

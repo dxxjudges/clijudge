@@ -38,13 +38,23 @@ function binaryPath() {
     throw new Error('dxx-judge-kernel: unsupported platform linux/' + process.arch + ' (supported: x64, arm64)');
   }
   if (process.platform === 'darwin') {
+    let native;
     if (process.arch === 'arm64') {
-      return path.join(root, 'prebuilds', 'macos-arm64', 'dxx-judge-kernel-macos-arm64.bin');
+      native = ['macos-arm64', 'dxx-judge-kernel-macos-arm64.bin'];
+    } else if (process.arch === 'x64') {
+      native = ['macos', 'dxx-judge-kernel-macos.bin'];
+    } else {
+      throw new Error('dxx-judge-kernel: unsupported platform darwin/' + process.arch + ' (supported: x64, arm64)');
     }
-    if (process.arch === 'x64') {
-      return path.join(root, 'prebuilds', 'macos', 'dxx-judge-kernel-macos.bin');
-    }
-    throw new Error('dxx-judge-kernel: unsupported platform darwin/' + process.arch + ' (supported: x64, arm64)');
+    const nativePath = path.join(root, 'prebuilds', native[0], native[1]);
+    if (fs.existsSync(nativePath)) return nativePath;
+    // 发布产物可能只包含一种 macOS 架构：Apple Silicon 可经 Rosetta 2 运行 x64 版本
+    const alt = native[0] === 'macos'
+      ? ['macos-arm64', 'dxx-judge-kernel-macos-arm64.bin']
+      : ['macos', 'dxx-judge-kernel-macos.bin'];
+    const altPath = path.join(root, 'prebuilds', alt[0], alt[1]);
+    if (fs.existsSync(altPath)) return altPath;
+    return nativePath; // 交给 locateBinary 报缺失（消息里是期望的原生路径）
   }
   throw new Error('dxx-judge-kernel: unsupported platform "' + process.platform + '"');
 }

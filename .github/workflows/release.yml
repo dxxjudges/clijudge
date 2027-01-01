@@ -108,7 +108,7 @@ jobs:
           path: clijudge-linux-arm64.bin
 
   build-macos:
-    runs-on: macos-13
+    runs-on: macos-latest
 
     steps:
       - name: Checkout
@@ -128,39 +128,19 @@ jobs:
       - name: Smoke test (Seatbelt + setrlimit)
         run: bash tests/smoke_macos.sh
 
+      # 单个 macos-latest 只给一种架构：按 runner 实际架构决定产物名
       - name: Rename for release
-        run: mv clijudge clijudge-macos.bin
+        run: |
+          case "$(uname -m)" in
+            arm64) mv clijudge clijudge-macos-arm64.bin ;;
+            *)     mv clijudge clijudge-macos.bin ;;
+          esac
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: clijudge-macos-${{ github.ref_name }}
-          path: clijudge-macos.bin
-
-  build-macos-arm64:
-    runs-on: macos-14
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Build (clang++, Seatbelt is part of libSystem)
-        run: |
-          clang++ -std=c++17 -O2 -Wall -I include -o clijudge src/main.cpp
-
-      - name: Smoke test (Seatbelt + setrlimit)
-        run: bash tests/smoke_macos.sh
-
-      - name: Rename for release
-        run: mv clijudge clijudge-macos-arm64.bin
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: clijudge-macos-arm64-${{ github.ref_name }}
-          path: clijudge-macos-arm64.bin
+          path: clijudge-macos*.bin
 
   build-windows-arm64:
     runs-on: windows-11-arm
@@ -262,7 +242,7 @@ jobs:
           '
 
   release:
-    needs: [build-windows, build-linux, build-windows-arm64, build-linux-arm64, build-android-arm64, build-macos, build-macos-arm64]
+    needs: [build-windows, build-linux, build-windows-arm64, build-linux-arm64, build-android-arm64, build-macos]
     runs-on: ubuntu-latest
     
     steps:
@@ -340,8 +320,7 @@ jobs:
             dist/clijudge-windows-arm64.exe
             dist/clijudge-linux-arm64.bin
             dist/clijudge-android-arm64.bin
-            dist/clijudge-macos.bin
-            dist/clijudge-macos-arm64.bin
+            dist/clijudge-macos*.bin
             dist/clijudge-LICENSE.txt
             dist/clijudge-THIRD_PARTY_NOTICES.md
           draft: false
