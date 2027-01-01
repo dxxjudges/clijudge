@@ -2368,14 +2368,29 @@ inline SandboxResult sandbox_run(
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
 
-// ── 进程内存采样: 物理足迹 phys_footprint（字节 → kB）─────────
-// 口径与 Windows PeakProcessMemoryUsed / Linux VmHWM 可比；
-// 进程已退出时 proc_pid_rusage 失败 → 返回 0（峰值由轮询保存）。
+// ── 进程内存采样: phys_footprint（字节 → kB）─────────
+// 口径与 Windows PeakProcessMemoryUsed / Linux VmHWM 可比。
+// 同时取 proc_pidinfo(PROC_PIDTASKINFO).pti_resident_size 作冗余：不同 macOS
+// 版本上 proc_pid_rusage 的可用性/口径并不一致（实测某些 runner 上
+// ri_phys_footprint 恒为极小值），两者取大值可避免漏判 MLE。
+#ifndef PROC_PIDTASKINFO
+#define PROC_PIDTASKINFO 4 // libproc.h 中恒为 4，老 SDK 缺失时兜底
+#endif
 inline size_t readPhysFootprintKB(pid_t pid) {
+    size_t kb = 0;
     struct rusage_info_v2 ri;
     memset(&ri, 0, sizeof(ri));
-    if (proc_pid_rusage((int)pid, RUSAGE_INFO_V2, (rusage_info_t*)&ri) != 0) return 0;
-    return (size_t)(ri.ri_phys_footprint / 1024);
+    if (proc_pid_rusage((int)pid, RUSAGE_INFO_V2, (rusage_info_t*)&ri) == 0) {
+        size_t fp = (size_t)(ri.ri_phys_footprint / 1024);
+        if (fp > kb) kb = fp;
+    }
+    struct proc_taskinfo ti;
+    memset(&ti, 0, sizeof(ti));
+    if (proc_pidinfo((int)pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti)) {
+        size_t rss = (size_t)(ti.pti_resident_size / 1024);
+        if (rss > kb) kb = rss;
+    }
+    return kb;
 }
 
 // ── 统计目标进程组内的进程数（proc_listpids PROC_PGRP_ONLY）────
