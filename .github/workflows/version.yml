@@ -53,6 +53,10 @@ jobs:
           git commit -m "build $VERSION"
           git push origin HEAD:main
 
-          # 该 push 由 GITHUB_TOKEN 发起，不会触发工作流，改为显式派发
+          # 该 push 由 GITHUB_TOKEN 发起，不会触发工作流，改为显式派发。
+          # npm-publish 也在这里一并派发：它的 workflow_run 触发拿到的 head_sha 是
+          # 本次 bump 之前的提交（package.json 还是旧版本），会判定"无需发布"而跳过，
+          # 因此升版后必须显式派发（其 workflow_dispatch 分支直接按新版本发布）。
           gh workflow run release.yml --ref main
-          echo "::notice::bumped to $VERSION and dispatched Build and Release"
+          gh workflow run npm-publish.yml --ref main
+          echo "::notice::bumped to $VERSION and dispatched Build and Release + npm publish"
