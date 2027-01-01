@@ -219,6 +219,52 @@ if [ "$fail" -ne 0 ]; then
   fi
   echo "--- sandbox debug ---"
   cat "$TROOT/sbx.dbg" 2>/dev/null || echo "(no sbx debug output)"
+
+  # 内存口径实测: 直接验证 proc_pid_rusage / proc_pidinfo 在本机能否取到 RSS
+  cat > "$DIAG/hog.c" <<'HOGEOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(void) {
+  for (int i = 0; i < 128; i++) {
+    char* p = (char*)malloc(1 << 20);
+    if (!p) { printf("alloc-fail at %d\n", i); break; }
+    memset(p, 1, 1 << 20);
+  }
+  sleep(3);
+  return 0;
+}
+HOGEOF
+  cat > "$DIAG/apiprobe.c" <<'PROBEEOF'
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <libproc.h>
+int main(void) {
+  pid_t pid = fork();
+  if (pid == 0) { execl("./hog", "hog", (char*)0); _exit(127); }
+  for (int i = 0; i < 6; i++) {
+    usleep(300000);
+    struct rusage_info_v2 ri; memset(&ri, 0, sizeof(ri));
+    int r1 = proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t*)&ri);
+    struct proc_taskinfo ti; memset(&ti, 0, sizeof(ti));
+    int r2 = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti));
+    printf("iter=%d rusage_rc=%d footprint=%lluMB pidinfo_rc=%d rss=%lluMB\n",
+           i, r1, (unsigned long long)(ri.ri_phys_footprint >> 20),
+           r2, (unsigned long long)(ti.pti_resident_size >> 20));
+    fflush(stdout);
+  }
+  waitpid(pid, 0, 0);
+  return 0;
+}
+PROBEEOF
+  if clang -O2 -o "$DIAG/hog" "$DIAG/hog.c" 2>/dev/null && \
+     clang -O2 -o "$DIAG/apiprobe" "$DIAG/apiprobe.c" 2>/dev/null; then
+    echo "--- memory api probe ---"
+    ( cd "$DIAG" && ./apiprobe )
+  fi
 fi
 
 [ "$fail" -eq 0 ]
