@@ -35,12 +35,12 @@
 //   7. 126/127 统一视为沙箱安装失败 → SANDBOX_ERROR（与 Windows 侧一致）
 //
 // macOS 安全特性:
-//   1. Seatbelt（sandbox_init + SBPL）: 以 (deny default) 为起点，只放行
-//      系统只读路径 / 程序自身可执行文件 / workingDir 与 TMPDIR 读写；
-//      默认 (deny network*) 封网；maxProcesses==1 时不放行 process-fork
-//      —— 对应 Linux 的只读根 + seccomp + 空网卡
+//   1. Seatbelt（sandbox_init + SBPL）: 以 (deny default) 为起点，
+//      读全放行（对齐 Linux 只读根）、写仅限 workingDir/TMPDIR、
+//      (deny network*) 封网、maxProcesses==1 时不放行 process-fork、
+//      process-exec 仅允许程序自身 —— 对应 Linux 的只读根 + seccomp + 空网卡
 //   2. 资源限制: setrlimit(CPU/DATA/STACK/FSIZE/CORE) 兜底 + 父进程 10ms 轮询
-//      proc_pid_rusage(ri_phys_footprint) 判 MLE、proc_listpids(PROC_PGID_ONLY)
+//      proc_pid_rusage(ri_phys_footprint) 判 MLE、proc_listpids(PROC_PGRP_ONLY)
 //      判进程数，超限整组 SIGKILL
 //   3. 内存口径为单进程 phys_footprint（meta.mem_scope=process），无 cgroup 等价物；
 //      不设置 RLIMIT_AS —— dyld 共享缓存占用巨大虚拟地址空间，设了会让正常程序
@@ -54,7 +54,7 @@
 //   sandbox_run(..., fileMounts) 把主机文件/目录以只读方式放到 workingDir 下的
 //   相对路径（如 "data/1.in"），程序直接按相对路径打开即可。Linux 用
 //   bind mount + remount ro；Windows 无挂载命名空间，复制到目标并置只读属性；
-//   macOS 建符号链接指向主机原件，写保护由 SBPL 只放行 file-read* 保证
+//   macOS 建符号链接指向主机原件，写保护由 SBPL 的 file-write* 白名单保证
 //   （原始文件不会被程序修改）。相对路径拒绝 ".."、绝对路径与符号链接逃逸。
 //
 // 编译: g++ -O2 -static -o clijudge src/main.cpp -lpsapi -luserenv (仅 Windows 需链接库)
@@ -2410,38 +2410,36 @@ inline std::string sbplQuote(const std::string& s) {
 }
 
 // ── 生成 Seatbelt profile (SBPL) ──────────────────────────
-// exePath:  允许多次 exec 的那个可执行文件（literal，防跳到别的程序）
-// workDir:  可写工作目录；tmpDir: 可写临时目录
-// allowFork: false → 拒绝 process-fork（对齐 maxProcesses==1）
-// fioMounts: 文件 IO 映射的主机路径（只放行 file-read*，写入被拒）
+// 设计取舍（与 Linux 分支的「只读根 + 可写 bind」一一对应）:
+//   读：全系统可读      ←→  Linux remount 只读根（系统文件本来就人人可读）
+//   写：仅 workingDir / TMPDIR / 系统临时目录  ←→  bind 可写目录
+//   网络：deny network*  ←→  空网卡 + seccomp 拒 socket
+//   进程：allowFork=false 时不放行 process-fork  ←→  seccomp 拒 fork
+//
+// 为什么不用 (deny default) + 逐路径读白名单：任意语言的运行时在启动阶段都会
+// 用到 mach-lookup / ipc-posix-shm 等不被路径描述的能力，白名单式 profile 会让
+// 进程在 exec 之后**静默 SIGABRT**（stdout/stderr 全空，无法诊断），判题场景
+// 不可接受。判题真正关心的是「不能改系统、不能联网、不能乱起进程」，
+// 这三条由 deny network* + 写白名单 + fork 限制覆盖。
+//
+// exePath:  允许 exec 的那个可执行文件（literal，禁止跳到别的程序）
 inline std::string buildSeatbeltProfile(const std::string& exePath,
                                         const std::string& workDir,
                                         const std::string& tmpDir,
-                                        bool allowFork,
-                                        const std::vector<SbxFioMount>& fioMounts) {
+                                        bool allowFork) {
     std::string p;
-    p.reserve(2048);
+    p.reserve(1024);
     p += "(version 1)\n";
-    p += "(deny default)\n";              // 未显式放行的一律拒绝（fail-closed 基线）
+    p += "(deny default)\n";              // 未显式放行的一律拒绝
     p += "(deny network*)\n";             // 对应 Linux 空网卡 + seccomp 拒 socket
+    p += "(allow file-read*)\n";          // 读全放行（对齐只读根）
+    p += "(allow sysctl-read)\n";         // uname / hw.ncpu 等只读探测
+    p += "(allow mach-lookup)\n";         // 运行时/框架初始化（网络仍被 deny network* 拦住）
+    p += "(allow ipc-posix-shm*)\n";      // 运行时/多进程运行时的命名共享内存
     p += "(allow process-info* (target self))\n";
     p += "(allow signal (target self))\n";
-    p += "(allow sysctl-read)\n";         // uname / hw.ncpu 等只读探测
-    p += "(allow file-read-metadata)\n";  // stat/lstat: 不含内容读取
-    // 系统只读路径（dyld / libc / 框架 / 工具链 / 证书 / 时区 / 系统数据库）
-    static const char* kSysRead[] = {
-        "/usr/lib", "/usr/share", "/usr/bin", "/usr/sbin", "/usr/local",
-        "/usr/include", "/bin", "/sbin", "/System", "/Library",
-        "/opt/homebrew", "/private/var/db", "/private/var/db/dyld",
-        "/private/var/db/timezone", "/private/etc", "/dev",
-    };
-    p += "(allow file-read*\n";
-    p += "  (literal " + sbplQuote(exePath) + ")\n";
-    for (const char* d : kSysRead) p += "  (subpath " + sbplQuote(d) + ")\n";
-    for (const auto& m : fioMounts) p += "  (subpath " + sbplQuote(m.host) + ")\n";
-    p += ")\n";
     // 可写区域: 工作目录 + 临时目录（含 /private/var/folders 下的每用户 TMPDIR）
-    p += "(allow file-read* file-write*\n";
+    p += "(allow file-write*\n";
     if (!workDir.empty()) p += "  (subpath " + sbplQuote(workDir) + ")\n";
     if (!tmpDir.empty()) p += "  (subpath " + sbplQuote(tmpDir) + ")\n";
     p += "  (subpath \"/private/tmp\")\n";
@@ -2451,18 +2449,11 @@ inline std::string buildSeatbeltProfile(const std::string& exePath,
     // 设备写入（stdout/stderr 重定向到 /dev/null 等常见用法）
     p += "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\")"
          " (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n";
-    // 自身可执行文件: profile 在 exec 之前生效，不放行则 execve 直接被拒。
-    // file-map-executable 是 dyld 映射可执行页（mmap PROT_EXEC）时需要的能力，
-    // 系统库与工作目录内的产物同样需要，否则 exec 会在加载阶段失败。
+    // 自身可执行文件: profile 在 exec 之前生效，不放行则 execve 直接被拒
     p += "(allow process-exec (literal " + sbplQuote(exePath) + "))\n";
-    p += "(allow file-map-executable\n";
-    p += "  (literal " + sbplQuote(exePath) + ")\n";
-    if (!workDir.empty()) p += "  (subpath " + sbplQuote(workDir) + ")\n";
-    for (const char* d : kSysRead) p += "  (subpath " + sbplQuote(d) + ")\n";
-    p += ")\n";
     if (allowFork) {
         p += "(allow process-fork)\n";
-        // 解释器/编译器等可信侧需要 exec 子程序；进程数仍由父进程轮询约束
+        // 解释器/编译器等需要 exec 子程序；进程数仍由父进程轮询约束
         p += "(allow process-exec)\n";
     }
     return p;
@@ -2585,7 +2576,6 @@ inline SandboxResult sandbox_run(
     }
 
     // ── 文件 IO: 父进程内完成路径校验与链接建立 ─────────────
-    std::vector<SbxFioMount> fioMounts;
     if (!fileMounts.empty()) {
         if (workDirReal.empty()) {
             sbxDebugLog("fio-noworkdir", 0, 0);
@@ -2614,7 +2604,6 @@ inline SandboxResult sandbox_run(
                     sbxDebugLog("fio-link", errno, 0);
                     continue;
                 }
-                fioMounts.push_back({ hostAbs, "" });
             }
         }
     }
@@ -2647,8 +2636,7 @@ inline SandboxResult sandbox_run(
     const bool denyProcessCreate = useSeatbelt && maxProcesses == 1;
     std::string profile;
     if (useSeatbelt) {
-        profile = buildSeatbeltProfile(resolved, workDirReal, tmpDirReal,
-                                       !denyProcessCreate, fioMounts);
+        profile = buildSeatbeltProfile(resolved, workDirReal, tmpDirReal, !denyProcessCreate);
     }
 
     pid_t pid = fork();
