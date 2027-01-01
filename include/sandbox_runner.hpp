@@ -2451,8 +2451,15 @@ inline std::string buildSeatbeltProfile(const std::string& exePath,
     // 设备写入（stdout/stderr 重定向到 /dev/null 等常见用法）
     p += "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\")"
          " (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n";
-    // 自身可执行文件: profile 在 exec 之前生效，不放行则 execve 直接被拒
+    // 自身可执行文件: profile 在 exec 之前生效，不放行则 execve 直接被拒。
+    // file-map-executable 是 dyld 映射可执行页（mmap PROT_EXEC）时需要的能力，
+    // 系统库与工作目录内的产物同样需要，否则 exec 会在加载阶段失败。
     p += "(allow process-exec (literal " + sbplQuote(exePath) + "))\n";
+    p += "(allow file-map-executable\n";
+    p += "  (literal " + sbplQuote(exePath) + ")\n";
+    if (!workDir.empty()) p += "  (subpath " + sbplQuote(workDir) + ")\n";
+    for (const char* d : kSysRead) p += "  (subpath " + sbplQuote(d) + ")\n";
+    p += ")\n";
     if (allowFork) {
         p += "(allow process-fork)\n";
         // 解释器/编译器等可信侧需要 exec 子程序；进程数仍由父进程轮询约束
@@ -2536,10 +2543,16 @@ inline SandboxResult sandbox_run(
     // 系统调用，不在子进程里触碰分配器（多线程评测下会死锁）。
     std::string resolved = resolveInPath(exePath);
     {
-        // Seatbelt 按绝对路径匹配，且子进程会 chdir，故先转绝对路径
+        // Seatbelt 按「真实路径」匹配策略，且子进程会 chdir，故先转绝对路径并消解
+        // 符号链接：macOS 上 /var、/tmp 都指向 /private/...，只做 absolute() 会让
+        // process-exec (literal /var/...) 与实际的 /private/var/... 对不上而被拒。
         std::error_code ec;
-        std::string abs = std::filesystem::absolute(resolved, ec).string();
-        if (!ec && !abs.empty() && abs[0] == '/') resolved = abs;
+        std::string canon = std::filesystem::weakly_canonical(resolved, ec).string();
+        if (ec || canon.empty()) {
+            ec.clear();
+            canon = std::filesystem::absolute(resolved, ec).string();
+        }
+        if (!ec && !canon.empty() && canon[0] == '/') resolved = canon;
     }
 
     std::vector<std::string> storage;
@@ -2725,7 +2738,8 @@ inline SandboxResult sandbox_run(
         }
 
         execve(resolved.c_str(), argv.data(), envp.data());
-        _exit(127); // exec 失败
+        sbxDebugLog("execve", errno, level); // exec 被拒/路径失效：上层按 127 判 SANDBOX_ERROR
+        _exit(127);
     }
 
     // 父进程兜底设置进程组（防子进程先于 setpgid 退出的竞态，无害）
