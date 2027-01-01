@@ -193,5 +193,28 @@ run problem submit "$P8" "$W/exec.cpp" --as alice
 
 echo "----------------------------------------"
 echo "macOS smoke: $pass passed, $fail failed"
-[ -f "$TROOT/sbx.dbg" ] && { echo "--- sandbox debug ---"; cat "$TROOT/sbx.dbg"; }
+
+# 失败时补充诊断: 用 kernel（它会回传子进程 stderr）直接跑一个最小程序，
+# 分别覆盖 untrusted（Seatbelt）与 trusted（仅 rlimit），用于区分
+# "Seatbelt 能力限制导致崩溃" 与 "资源限制导致崩溃"。
+if [ "$fail" -ne 0 ]; then
+  REPO="$(cd "$(dirname "$0")/.." && pwd)"
+  DIAG="$TROOT/diag"
+  mkdir -p "$DIAG"
+  printf '#include <stdio.h>\nint main(){printf("hi\\n");return 0;}\n' > "$DIAG/hello.c"
+  clang -O2 -o "$DIAG/hello" "$DIAG/hello.c" 2>/dev/null || true
+  clang++ -std=c++17 -O2 -Wall -I "$REPO/include" -o "$DIAG/kernel" "$REPO/npm/kernel_main.cpp" 2>/dev/null || true
+  if [ -x "$DIAG/hello" ] && [ -x "$DIAG/kernel" ]; then
+    for trusted in false true; do
+      echo "--- kernel diag: trusted=$trusted ---"
+      printf '{"exe":"%s/hello","timeLimitMs":2000,"memoryLimitMB":256,"trusted":%s}\n' \
+        "$DIAG" "$trusted" > "$DIAG/req.json"
+      "$DIAG/kernel" < "$DIAG/req.json" > "$DIAG/res.json" 2>&1 || true
+      python3 -c "import json,base64;d=json.load(open('$DIAG/res.json'));print({k:v for k,v in d.items() if k not in ('stdout','stderr')});print('STDOUT:',repr(base64.b64decode(d.get('stdout') or '')));print('STDERR:',repr(base64.b64decode(d.get('stderr') or '')))" 2>/dev/null || cat "$DIAG/res.json"
+    done
+  fi
+  echo "--- sandbox debug ---"
+  cat "$TROOT/sbx.dbg" 2>/dev/null || echo "(no sbx debug output)"
+fi
+
 [ "$fail" -eq 0 ]
