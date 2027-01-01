@@ -972,6 +972,22 @@ inline SandboxResult sandbox_run(
         }
     }
 
+    // 3b. Low-IL 路径把工作目录完整性标签递归降为 LOW（在创建子进程之前完成）
+    // 只作用于 workingDir：结果目录（stdout/stderr/meta）由父进程预先打开句柄，
+    // 子进程通过继承句柄写入，不需要也不应改动其完整性标签。
+    // 时序: 重标必须早于 CreateProcess。若在子进程已创建（挂起）时再改目录安全
+    // 描述符，第三方安全/沙箱代理注入到子进程里的 DLL 会被这一动作触发，偶发把
+    // 子进程卡在退出路径上不再退出（被墙钟超时杀掉）。实测（注入型代理 DLL 环境）:
+    // 创建后重标 ≈ 7%（21/300），创建前重标 ≈ 1.3%（2/150）。
+    bool noRelabel = false;
+    {
+        const char* env = getenv("CLIJUDGE_NO_RELABEL");
+        if (!env) env = getenv("WINOJ_NO_RELABEL");
+        if (env && env[0] == '1') noRelabel = true;
+    }
+    if (lowIl && !noRelabel && !workingDir.empty())
+        setLowLabelRecursive(utf8ToWide(workingDir.c_str()).c_str());
+
     BOOL ok = FALSE;
 
     // 受限令牌路径; 可信运行使用普通 CreateProcess (同 LemonLime 编译行为);
@@ -1000,19 +1016,6 @@ inline SandboxResult sandbox_run(
         CloseHandle(hJob);
         if (hRestricted) CloseHandle(hRestricted);
         return result;
-    }
-
-    // 3b. Low-IL 路径把工作目录完整性标签递归降为 LOW
-    // 只作用于 workingDir：结果目录（stdout/stderr/meta）由父进程预先打开句柄，
-    // 子进程通过继承句柄写入，不需要也不应改动其完整性标签。
-    bool noRelabel = false;
-    {
-        const char* env = getenv("CLIJUDGE_NO_RELABEL");
-        if (!env) env = getenv("WINOJ_NO_RELABEL");
-        if (env && env[0] == '1') noRelabel = true;
-    }
-    if (lowIl && !noRelabel && !workingDir.empty()) {
-        setLowLabelRecursive(utf8ToWide(workingDir.c_str()).c_str());
     }
 
     // 4. 绑定到 Job Object (进程仍挂起)
@@ -2870,6 +2873,7 @@ inline SandboxResult sandbox_run(
 #include <future>
 #include <thread>
 #include <filesystem>
+#include <fstream>
 
 namespace clijudge {
 
@@ -3005,6 +3009,177 @@ inline SandboxPairResult sandbox_run_pair(
     pr.b = futB.get();
     closeAll();
     return pr;
+}
+
+// ══════════════════════════════════════════════════════════════
+// 链式（线性）运行：stage[0].stdout → stage[1].stdin →
+//                  stage[1].stdout → stage[2].stdin → ...
+//
+// 语义: 依次串联 N 个进程，前一段的 stdout 直接接到后一段的 stdin；
+// 首段 stdin 为空文件（显式 EOF，不继承评测进程标准输入），末段 stdout
+// 落盘为 chain_last_stdout.txt（上层需要从 stdout 取最终答案时使用）。
+// 各段时限/内存/进程数/可信级别独立；stderr 与 meta 落盘到 resultDir
+// （缺省 = workDir），文件名为 chain_<i>_stderr.txt / chain_<i>_meta.json。
+//
+// 所有段并发启动：任何一段的输出都可能写满管道缓冲，串行启动会互相阻塞。
+// 某段结束后父进程立刻关闭它持有的该段管道端，让下游读到 EOF。
+// ══════════════════════════════════════════════════════════════
+struct SandboxChainResult {
+    std::vector<SandboxResult> stages;
+    std::vector<std::string> stderrPaths;
+    std::vector<std::string> metaPaths;
+    std::string lastStdoutPath;   // 末段 stdout 落盘路径
+    std::string error;            // 非空 = 管道创建/准备失败 (各段均未运行)
+};
+
+inline SandboxChainResult sandbox_run_chain(
+    const std::vector<SandboxPairSpec>& stages,
+    const std::string& workDir,
+    const std::string& resultDir = "",
+    size_t outputLimitBytes = 0
+) {
+    SandboxChainResult cr;
+    const size_t n = stages.size();
+    if (n == 0) {
+        cr.error = "System Error: empty run chain";
+        return cr;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(workDir, ec);
+    const std::string rdir = resultDir.empty() ? workDir : resultDir;
+    std::filesystem::create_directories(rdir, ec);
+
+    cr.stages.assign(n, SandboxResult{ 0, 0, 0, "null", false });
+    cr.stderrPaths.resize(n);
+    cr.metaPaths.resize(n);
+    cr.lastStdoutPath = (std::filesystem::path(rdir) / "chain_last_stdout.txt").string();
+    std::remove(cr.lastStdoutPath.c_str());
+
+    std::vector<SandboxStdio> ios(n);
+    for (size_t i = 0; i < n; i++) {
+        ios[i].inherit = false;
+        cr.stderrPaths[i] = (std::filesystem::path(rdir) /
+                             ("chain_" + std::to_string(i) + "_stderr.txt")).string();
+        cr.metaPaths[i] = (std::filesystem::path(rdir) /
+                           ("chain_" + std::to_string(i) + "_meta.json")).string();
+        ios[i].stderrPath = cr.stderrPaths[i];
+        std::remove(cr.metaPaths[i].c_str());
+    }
+    ios[n - 1].stdoutPath = cr.lastStdoutPath;
+    // 首段 stdin: 空文件, 保证读到 EOF 而不是继承评测进程的标准输入
+    const std::string emptyIn = (std::filesystem::path(rdir) / "chain_empty_in.txt").string();
+    {
+        std::ofstream f(emptyIn, std::ios::binary);
+        if (!f) {
+            cr.error = "System Error: cannot prepare chain stdin";
+            return cr;
+        }
+    }
+    ios[0].stdinPath = emptyIn;
+
+    // 管道端持有者: 第 i 根管子连接 stage[i] 的 stdout 与 stage[i+1] 的 stdin,
+    // 两端分别只交给一个进程使用 (spawn 窗口内各自临时开启继承)。
+    struct ChainPipe {
+#ifdef _WIN32
+        HANDLE rd = NULL;
+        HANDLE wr = NULL;
+#else
+        int rd = -1;
+        int wr = -1;
+#endif
+    };
+    std::vector<ChainPipe> pipes(n > 1 ? n - 1 : 0);
+
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES saN = {};
+    saN.nLength = sizeof(saN);
+    saN.bInheritHandle = FALSE;
+    for (size_t i = 0; i + 1 < n; i++) {
+        if (!CreatePipe(&pipes[i].rd, &pipes[i].wr, &saN, 0)) {
+            for (auto& p : pipes) {
+                if (p.rd) CloseHandle(p.rd);
+                if (p.wr) CloseHandle(p.wr);
+            }
+            cr.error = "System Error: pipe creation failed";
+            return cr;
+        }
+    }
+    for (size_t i = 0; i + 1 < n; i++) {
+        ios[i].hStdout = pipes[i].wr;       // stage i 写
+        ios[i + 1].hStdin = pipes[i].rd;    // stage i+1 读
+    }
+    // 关闭某段持有的两端 (该段结束后调用, 让下游读到 EOF)
+    auto closeStage = [&](size_t i) {
+        if (i + 1 < n && pipes[i].wr) { CloseHandle(pipes[i].wr); pipes[i].wr = NULL; }
+        if (i > 0 && pipes[i - 1].rd) { CloseHandle(pipes[i - 1].rd); pipes[i - 1].rd = NULL; }
+    };
+    auto closeAll = [&]() {
+        for (auto& p : pipes) {
+            if (p.rd) { CloseHandle(p.rd); p.rd = NULL; }
+            if (p.wr) { CloseHandle(p.wr); p.wr = NULL; }
+        }
+    };
+#else
+    for (size_t i = 0; i + 1 < n; i++) {
+        int fds[2] = { -1, -1 };
+        if (pipe(fds) != 0) {
+            for (auto& p : pipes) {
+                if (p.rd >= 0) ::close(p.rd);
+                if (p.wr >= 0) ::close(p.wr);
+            }
+            cr.error = "System Error: pipe creation failed";
+            return cr;
+        }
+        pipes[i].rd = fds[0];
+        pipes[i].wr = fds[1];
+    }
+    for (size_t i = 0; i + 1 < n; i++) {
+        ios[i].fdStdout = pipes[i].wr;
+        ios[i + 1].fdStdin = pipes[i].rd;
+    }
+    auto closeStage = [&](size_t i) {
+        if (i + 1 < n && pipes[i].wr >= 0) { ::close(pipes[i].wr); pipes[i].wr = -1; }
+        if (i > 0 && pipes[i - 1].rd >= 0) { ::close(pipes[i - 1].rd); pipes[i - 1].rd = -1; }
+    };
+    auto closeAll = [&]() {
+        for (auto& p : pipes) {
+            if (p.rd >= 0) { ::close(p.rd); p.rd = -1; }
+            if (p.wr >= 0) { ::close(p.wr); p.wr = -1; }
+        }
+    };
+#endif
+
+    std::vector<std::future<SandboxResult>> futs;
+    futs.reserve(n);
+    for (size_t i = 0; i < n; i++) {
+        futs.push_back(std::async(std::launch::async, [&, i]() {
+            return sandbox_run((unsigned int)stages[i].timeLimitMs,
+                               (size_t)stages[i].memoryLimitMB,
+                               (unsigned int)stages[i].maxProcesses,
+                               cr.metaPaths[i].c_str(), stages[i].exe.c_str(),
+                               stages[i].args, false, &ios[i], workDir,
+                               stages[i].extraEnv, outputLimitBytes, stages[i].trusted);
+        }));
+    }
+
+    // 轮询: 一段结束后立刻关闭其父进程端副本 (否则下游等不到 EOF)
+    std::vector<bool> done(n, false);
+    size_t remaining = n;
+    while (remaining > 0) {
+        for (size_t i = 0; i < n; i++) {
+            if (done[i]) continue;
+            if (futs[i].wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                done[i] = true;
+                remaining--;
+                closeStage(i);
+            }
+        }
+        if (remaining > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    for (size_t i = 0; i < n; i++) cr.stages[i] = futs[i].get();
+    closeAll();
+    return cr;
 }
 
 } // namespace clijudge

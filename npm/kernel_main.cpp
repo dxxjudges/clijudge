@@ -17,7 +17,9 @@
 //                      { exe, args?, env?, timeLimitMs?, memoryLimitMB?,
 //                        maxProcesses?, trusted? }
 //   selfInteraction    自交互题: 同一 exe 再跑一份并互连 stdio
-//                      { args0?, args1?, env0?, env1?, timeLimitMs?, ... }
+//                      { args0?, args1?, env0?, env1?, timeLimitMs?, ...,
+//                        middle? }  中间程序 middle 给出时改为链式:
+//                        exe.stdout → middle.stdin, middle.stdout → peer.stdin
 //                        (与 interactor 互斥)
 //   checker            主程序结束后运行的检查器 (退出码 0 = 通过)
 //                      { exe, args?, env?, timeLimitMs?, ... }  trusted 缺省 true
@@ -227,9 +229,7 @@ int main() {
         }
         return true;
     };
-    auto parseSub = [&](const char* key, SubSpec& s, bool requireExe) -> std::string {
-        if (!req.contains(key)) return std::string();
-        const json& o = req[key];
+    auto parseSubObj = [&](const char* key, const json& o, SubSpec& s, bool requireExe) -> std::string {
         if (!o.is_object()) return std::string(key) + " must be an object";
         s.present = true;
         if (o.contains("exe")) {
@@ -266,8 +266,12 @@ int main() {
         if (o.contains("trusted")) s.trusted = o["trusted"].get<bool>() ? 1 : 0;
         return std::string();
     };
+    auto parseSub = [&](const char* key, SubSpec& s, bool requireExe) -> std::string {
+        if (!req.contains(key)) return std::string();
+        return parseSubObj(key, req[key], s, requireExe);
+    };
 
-    SubSpec interactor, checker, selfIx;
+    SubSpec interactor, checker, selfIx, selfMid;
     if (std::string err = parseSub("interactor", interactor, true); !err.empty()) return fail(err);
     if (std::string err = parseSub("checker", checker, true); !err.empty()) return fail(err);
     if (req.contains("selfInteraction")) {
@@ -308,6 +312,12 @@ int main() {
         if (o.contains("maxProcesses"))
             selfIx.maxProcesses = clampLL((long long)o["maxProcesses"].get<double>(), 1, 4096);
         if (o.contains("trusted")) selfIx.trusted = o["trusted"].get<bool>() ? 1 : 0;
+        // 中间程序 (可选): 插在两次自交互运行之间, 串联 stdio
+        if (o.contains("middle")) {
+            if (std::string err = parseSubObj("selfInteraction.middle", o["middle"], selfMid, true);
+                !err.empty())
+                return fail(err);
+        }
     }
     if (interactor.present && selfIx.present)
         return fail("interactor and selfInteraction are mutually exclusive");
@@ -401,25 +411,67 @@ int main() {
         if (sub.maxProcesses >= 0) specB.maxProcesses = (int)sub.maxProcesses;
         if (sub.trusted >= 0) specB.trusted = (sub.trusted != 0);
 
-        clijudge::SandboxPairResult pr = clijudge::sandbox_run_pair(
-            specA, specB, workDir, pairDir.string(), (size_t)outLimit);
-        if (!pr.error.empty()) {
-            cleanup();
-            return fail(pr.error);
+        if (selfMid.present) {
+            // 链式: exe.stdout → middle.stdin, middle.stdout → peer.stdin,
+            //       peer.stdout 落盘后回传 (顶层仍描述第一份进程)
+            clijudge::SandboxPairSpec specM;
+            specM.exe = selfMid.exe;
+            specM.args = selfMid.args;
+            specM.extraEnv = selfMid.env;
+            specM.timeLimitMs = specA.timeLimitMs;
+            specM.memoryLimitMB = specA.memoryLimitMB;
+            specM.maxProcesses = 1;
+            specM.trusted = true;   // 中间程序属于出题方提供的可信程序
+            if (selfMid.timeLimitMs >= 0) specM.timeLimitMs = (int)selfMid.timeLimitMs;
+            if (selfMid.memoryLimitMB >= 0) specM.memoryLimitMB = (int)selfMid.memoryLimitMB;
+            if (selfMid.maxProcesses >= 0) specM.maxProcesses = (int)selfMid.maxProcesses;
+            if (selfMid.trusted >= 0) specM.trusted = (selfMid.trusted != 0);
+
+            clijudge::SandboxChainResult chr = clijudge::sandbox_run_chain(
+                { specA, specM, specB }, workDir, pairDir.string(), (size_t)outLimit);
+            if (!chr.error.empty()) {
+                cleanup();
+                return fail(chr.error);
+            }
+            bool aErrTrunc = false, mErrTrunc = false, bErrTrunc = false, bOutTrunc = false;
+            std::string aErr = readFileLimited(chr.stderrPaths[0], kMaxCaptureBytes, aErrTrunc);
+            std::string mErr = readFileLimited(chr.stderrPaths[1], kMaxCaptureBytes, mErrTrunc);
+            std::string bErr = readFileLimited(chr.stderrPaths[2], kMaxCaptureBytes, bErrTrunc);
+            std::string bOut = readFileLimited(chr.lastStdoutPath, kMaxCaptureBytes, bOutTrunc);
+            fillSide(resp, chr.stages[0], std::string(), aErr, false, aErrTrunc);
+            json middle;
+            fillSide(middle, chr.stages[1], std::string(), mErr, false, mErrTrunc);
+            json peer;
+            fillSide(peer, chr.stages[2], bOut, bErr, bOutTrunc, bErrTrunc);
+            resp["middle"] = middle;
+            resp["peer"] = peer;
+            resp["pairMode"] = "selfInteractionChain";
+            runOk = chr.stages[0].success && chr.stages[1].success && chr.stages[2].success;
+            if (!runOk)
+                resp["error"] = std::string("sandbox failed to start: ") +
+                                (!chr.stages[0].success ? "exe"
+                                                        : (!chr.stages[1].success ? "middle" : "peer"));
+        } else {
+            clijudge::SandboxPairResult pr = clijudge::sandbox_run_pair(
+                specA, specB, workDir, pairDir.string(), (size_t)outLimit);
+            if (!pr.error.empty()) {
+                cleanup();
+                return fail(pr.error);
+            }
+            bool aErrTrunc = false, bErrTrunc = false;
+            std::string aErr = readFileLimited(pr.aStderrPath, kMaxCaptureBytes, aErrTrunc);
+            std::string bErr = readFileLimited(pr.bStderrPath, kMaxCaptureBytes, bErrTrunc);
+            // 顶层字段描述第一侧 (选手进程); stdout 已接入管道, 不单独捕获
+            fillSide(resp, pr.a, std::string(), aErr, false, aErrTrunc);
+            json peer;
+            fillSide(peer, pr.b, std::string(), bErr, false, bErrTrunc);
+            resp["peer"] = peer;
+            resp["pairMode"] = selfIx.present ? "selfInteraction" : "interactor";
+            runOk = pr.a.success && pr.b.success;
+            if (!runOk)
+                resp["error"] = std::string("sandbox failed to start: ") +
+                                (pr.a.success ? "peer" : "exe");
         }
-        bool aErrTrunc = false, bErrTrunc = false;
-        std::string aErr = readFileLimited(pr.aStderrPath, kMaxCaptureBytes, aErrTrunc);
-        std::string bErr = readFileLimited(pr.bStderrPath, kMaxCaptureBytes, bErrTrunc);
-        // 顶层字段描述第一侧 (选手进程); stdout 已接入管道, 不单独捕获
-        fillSide(resp, pr.a, std::string(), aErr, false, aErrTrunc);
-        json peer;
-        fillSide(peer, pr.b, std::string(), bErr, false, bErrTrunc);
-        resp["peer"] = peer;
-        resp["pairMode"] = selfIx.present ? "selfInteraction" : "interactor";
-        runOk = pr.a.success && pr.b.success;
-        if (!runOk)
-            resp["error"] = std::string("sandbox failed to start: ") +
-                            (pr.a.success ? "peer" : "exe");
     } else {
         {
             std::ofstream f(stdinPath, std::ios::binary);

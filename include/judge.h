@@ -1735,12 +1735,18 @@ inline TestCaseResult judgeDualTest(int tcId, int maxScore, const json& tc,
 }
 
 // ── 自交互题评测 (self_interaction) ──────────────────────────
-// 同一份选手可执行文件跑两份, stdio 互接 (0.stdout → 1.stdin, 1.stdout → 0.stdin);
-// 角色由参数 "0"/"1" 与环境变量 CLIJUDGE_ROLE=0/1 区分。
-// 测试输入写在选手工作目录的 input_file, 判定从同目录 output_file 读取
-// (缺失判 WA); 两侧状态取最差, 时间/内存取最大值。
+// 无中间程序: 同一份选手可执行文件跑两份, stdio 互接 (0.stdout → 1.stdin,
+//   1.stdout → 0.stdin); 角色由参数 "0"/"1" 与环境变量 CLIJUDGE_ROLE=0/1 区分。
+// 有中间程序: 第一份的 stdout 接中间程序 stdin, 中间程序 stdout 接第二份 stdin
+//   (0 → 中间程序 → 1)。中间程序以 argv = (scoreFile, messageFile) 可信运行:
+//   写了 scoreFile 即视为它已给出判定 (score 为本题得分, message 为提示,
+//   支持部分分), 未写则回退到最终输出的文本/SPJ 比较。
+// 测试输入写在选手工作目录的 input_file; 判定从同目录 output_file 读取
+// (有中间程序且 output_file 缺失时回退读第二份进程的 stdout), 缺失判 WA;
+// 两侧选手进程状态取最差, 时间/内存取最大值。
 inline TestCaseResult judgeSelfTest(int tcId, int maxScore, const json& tc,
                                     const std::string& exePath,
+                                    const std::string& middleExe,
                                     const std::string& ioDir,
                                     const std::string& dataDir,
                                     const TestCaseContext& ctx) {
@@ -1792,19 +1798,51 @@ inline TestCaseResult judgeSelfTest(int tcId, int maxScore, const json& tc,
     spec0.extraEnv.push_back("CLIJUDGE_ROLE=0");
     spec1.extraEnv.push_back("CLIJUDGE_ROLE=1");
 
-    clijudge::SandboxPairResult pr = clijudge::sandbox_run_pair(
-        spec0, spec1, runCwd, ioDir, settings::getFileWriteLimitBytes());
-    if (!pr.error.empty()) {
-        r.message = pr.error;
-        return r;
-    }
+    RunOutcome r0, r1, rm;
+    clijudge::SandboxPairResult pr;
+    clijudge::SandboxChainResult chain;
+    std::string scorePath, msgPath;
+    if (middleExe.empty()) {
+        pr = clijudge::sandbox_run_pair(
+            spec0, spec1, runCwd, ioDir, settings::getFileWriteLimitBytes());
+        if (!pr.error.empty()) {
+            r.message = pr.error;
+            return r;
+        }
+        r0 = readRunOutcome(pr.aMetaPath, "", pr.aStderrPath, ctx.timeLimitMs);
+        r1 = readRunOutcome(pr.bMetaPath, "", pr.bStderrPath, ctx.timeLimitMs);
+    } else {
+        // 中间程序的判题结果写在 dataDir: 两份选手进程都不可写该目录, 无法伪造
+        scorePath = platform::pathJoin(dataDir, "middle_score.txt");
+        msgPath = platform::pathJoin(dataDir, "middle_message.txt");
+        std::error_code ecs;
+        fs::remove(scorePath, ecs);
+        fs::remove(msgPath, ecs);
 
-    RunOutcome r0 = readRunOutcome(pr.aMetaPath, "", pr.aStderrPath, ctx.timeLimitMs);
-    RunOutcome r1 = readRunOutcome(pr.bMetaPath, "", pr.bStderrPath, ctx.timeLimitMs);
+        clijudge::SandboxPairSpec specM;
+        specM.exe = middleExe;
+        specM.args = { scorePath, msgPath };
+        specM.timeLimitMs = killLimit;
+        specM.memoryLimitMB = ctx.memoryLimitMB;
+        specM.maxProcesses = 1;
+        specM.extraEnv = settings::extraEnvList();
+        specM.trusted = true;   // 中间程序由出题方提供, 需读题面数据并写判题结果
+
+        chain = clijudge::sandbox_run_chain(
+            { spec0, specM, spec1 }, runCwd, ioDir, settings::getFileWriteLimitBytes());
+        if (!chain.error.empty()) {
+            r.message = chain.error;
+            return r;
+        }
+        r0 = readRunOutcome(chain.metaPaths[0], "", chain.stderrPaths[0], ctx.timeLimitMs);
+        rm = readRunOutcome(chain.metaPaths[1], "", chain.stderrPaths[1], ctx.timeLimitMs);
+        r1 = readRunOutcome(chain.metaPaths[2], chain.lastStdoutPath,
+                            chain.stderrPaths[2], ctx.timeLimitMs);
+    }
     r.timeUsedMs = std::max(r0.timeUsedMs, r1.timeUsedMs);
     r.memoryUsedKB = std::max(r0.memoryUsedKB, r1.memoryUsedKB);
 
-    // 任一侧异常 (TLE/MLE/RE/OLE/SE) 优先于答案判定
+    // 任一侧选手进程异常 (TLE/MLE/RE/OLE/SE) 优先于答案判定
     if (r0.status != JudgeStatus::ACCEPTED || r1.status != JudgeStatus::ACCEPTED) {
         bool bad0 = r0.status != JudgeStatus::ACCEPTED;
         const RunOutcome& bad = bad0 ? r0 : r1;
@@ -1813,10 +1851,77 @@ inline TestCaseResult judgeSelfTest(int tcId, int maxScore, const json& tc,
         return r;
     }
 
-    if (!fs::exists(outPath)) {
-        r.status = JudgeStatus::WRONG_ANSWER;
-        r.message = "Answer file not found: " + ctx.fileOutputName;
-        return r;
+    // 中间程序被沙箱异常终止 (超时/超内存/超进程/隔离失败) → 交互器错误;
+    // 正常退出但退出码非 0 不算失败 —— 中间程序的退出码不参与判定
+    if (!middleExe.empty()) {
+        json mMeta = readMetaFile(chain.metaPaths[1]);
+        std::string mSignal = mMeta.is_object() ? mMeta.value("signal", "null") : "null";
+        bool middleBroken = !mMeta.is_object() || (mSignal != "null") ||
+                            (rm.status == JudgeStatus::TIME_LIMIT_EXCEEDED);
+        if (middleBroken) {
+            r.status = JudgeStatus::INTERACTOR_ERROR;
+            r.message = "Middle program: " +
+                        (rm.status == JudgeStatus::ACCEPTED
+                             ? ("Interactor Error (" + mSignal + ")")
+                             : rm.message);
+            if (!rm.error.empty()) r.message += "\n" + trimTail(rm.error, 500);
+            return r;
+        }
+    }
+
+    // 中间程序判题: 写了 score 文件就以它为准 (支持部分分), 不按退出码判定
+    if (!scorePath.empty()) {
+        std::string scoreText = trimLineEnd(readFileContent(scorePath));
+        if (!scoreText.empty()) {
+            char* end = nullptr;
+            double score = std::strtod(scoreText.c_str(), &end);
+            if (end == scoreText.c_str() || (end && *end != '\0') ||
+                !std::isfinite(score) || score < 0) {
+                r.status = JudgeStatus::INTERACTOR_ERROR;
+                r.message = "Interactor Error: middle program wrote an unreadable score";
+                return r;
+            }
+            std::string msg = trimLineEnd(readFileContent(msgPath));
+            if (score >= (double)maxScore) {
+                r.status = JudgeStatus::ACCEPTED;
+                r.score = maxScore;
+                r.message = msg.empty() ? "Correct" : msg;
+            } else if (score <= 0.0) {
+                r.status = JudgeStatus::WRONG_ANSWER;
+                r.score = 0;
+                r.message = msg.empty() ? "Wrong Answer" : msg;
+            } else {
+                r.status = JudgeStatus::PARTIALLY_CORRECT;
+                r.score = (int)std::lround(score);
+                if (r.score < 0) r.score = 0;
+                if (r.score > maxScore) r.score = maxScore;
+                r.message = msg.empty() ? "Partially Correct" : msg;
+            }
+            return r;
+        }
+    }
+
+    // 最终答案: 优先读工作目录的 output_file; 无中间程序时没有 stdout 可回退
+    std::string answerText;
+    std::string actualPath = outPath;
+    if (fs::exists(outPath)) {
+        answerText = readFileContent(outPath);
+    } else {
+        std::error_code esz;
+        bool haveStdout = !chain.lastStdoutPath.empty() &&
+                          fs::exists(chain.lastStdoutPath, esz) &&
+                          fs::file_size(chain.lastStdoutPath, esz) > 0;
+        if (!haveStdout) {
+            r.status = JudgeStatus::WRONG_ANSWER;
+            r.message = "Answer file not found: " + ctx.fileOutputName;
+            return r;
+        }
+        answerText = readFileContent(chain.lastStdoutPath);
+        actualPath = platform::pathJoin(dataDir, "self_stdout.txt");
+        if (!writeFileContent(actualPath, answerText)) {
+            r.message = "System Error: cannot write answer file";
+            return r;
+        }
     }
 
     CompareResult cr;
@@ -1828,11 +1933,11 @@ inline TestCaseResult judgeSelfTest(int tcId, int maxScore, const json& tc,
             r.message = "System Error: cannot write test data files";
             return r;
         }
-        cr = runSpecialJudge(ctx.spjExe, ctx.compareMode, inputDummy, outPath,
+        cr = runSpecialJudge(ctx.spjExe, ctx.compareMode, inputDummy, actualPath,
                              expectedPath, maxScore, dataDir);
     } else {
         cr = compareOutputs(ctx.compareMode, tc.value("output_data", ""),
-                            readFileContent(outPath), maxScore,
+                            answerText, maxScore,
                             ctx.floatAbsTol, ctx.floatRelTol);
     }
     r.status = cr.status;
@@ -2175,6 +2280,52 @@ inline JudgeResult judgeSubmission(
         return result;
     }
 
+    // 自交互题中间程序 (可选): middle_code 内嵌源码 或 middle_exe 已有可执行文件
+    std::string middleExe;
+    if (pType == "self_interaction") {
+        std::string mCode = p.value("middle_code", "");
+        std::string mExeFile = p.value("middle_exe", "");
+        if (!mCode.empty()) {
+            std::string mSrc = platform::pathJoin(baseDir, "middle.cpp");
+            if (!writeFileContent(mSrc, mCode)) {
+                result.status = JudgeStatus::SYSTEM_ERROR;
+                result.compileError = "System Error: cannot write middle program source";
+                try { fs::remove_all(baseDir); } catch (...) {}
+                return result;
+            }
+            CompileResult mCr = compileSources({mSrc}, baseDir, "middle");
+            if (!mCr.success) {
+                result.status = JudgeStatus::SYSTEM_ERROR;
+                result.compileError = "Middle program compile failed:\n" + mCr.error;
+                try { fs::remove_all(baseDir); } catch (...) {}
+                return result;
+            }
+            middleExe = mCr.exePath;
+        } else if (!mExeFile.empty()) {
+            std::error_code ec;
+            if (!fs::exists(mExeFile, ec)) {
+                result.status = JudgeStatus::SYSTEM_ERROR;
+                result.compileError = "middle_exe not found: " + mExeFile;
+                try { fs::remove_all(baseDir); } catch (...) {}
+                return result;
+            }
+            fs::path mDst = fs::path(baseDir) / (std::string("middle") + platform::exeSuffix());
+            fs::copy_file(mExeFile, mDst, fs::copy_options::overwrite_existing, ec);
+            if (ec) {
+                result.status = JudgeStatus::SYSTEM_ERROR;
+                result.compileError = "Failed to copy middle_exe: " + ec.message();
+                try { fs::remove_all(baseDir); } catch (...) {}
+                return result;
+            }
+#ifndef _WIN32
+            fs::permissions(mDst, fs::perms::owner_all | fs::perms::group_read |
+                                 fs::perms::others_read,
+                            fs::perm_options::add, ec);
+#endif
+            middleExe = fs::absolute(mDst).string();
+        }
+    }
+
     // Special Judge
     if (isSpecialJudgeMode(mode)) {
         bool haveExe = !spjPath.empty() && fs::exists(spjPath);
@@ -2353,7 +2504,7 @@ inline JudgeResult judgeSubmission(
                     local.spjExe, ioDir);
             } else if (isSelf) {
                 testResults[i] = judgeSelfTest(
-                    tcId, tcScore, tc, cr.exePath, ioDir, dataDir, local);
+                    tcId, tcScore, tc, cr.exePath, middleExe, ioDir, dataDir, local);
             } else if (isDual) {
                 testResults[i] = judgeDualTest(
                     tcId, tcScore, tc, cr.exePath, cr.exeArgs, graderExe,

@@ -79,6 +79,7 @@ npm 包内置 7 个平台的二进制，`npm install` 不需要编译器、不�
 
 - **交互题 / 通信题**：`interactor` 指定对端程序，两侧 stdio 通过管道直接对接；
 - **自交互题**：`selfInteraction` 让同一个可执行文件跑两份、stdio 互连，用参数和环境变量区分角色；
+  给出 `selfInteraction.middle` 时改为链式（首份 → 中间程序 → 第二份）；
 - **构造题**：`checker` 在主程序结束后运行校验器，kernel 回传其退出码供调用方判定。
 
 ---
@@ -158,13 +159,17 @@ print(res["exitCode"], res["timeMs"], res["memoryKB"])
 | `outputLimitBytes` | number | `0` | 单个输出文件上限，0 = 不限，最大 16 MB |
 | `trusted` | boolean | `false` | 放宽隔离，仅用于编译器、SPJ 等可信程序 |
 | `interactor` | object | — | 交互题/通信题的对端进程 |
-| `selfInteraction` | object | — | 自交互题：同一 exe 跑两份并互连 stdio |
+| `selfInteraction` | object | — | 自交互题：同一 exe 跑两份并互连 stdio（给出 `middle` 时改为链式） |
 | `checker` | object | — | 主程序结束后运行的校验器（退出码 0 = 通过） |
 | `encoding` | `'utf8'` \| `'buffer'` | `'utf8'` | 仅 Node 封装层：stdout/stderr 的解码方式 |
 
 `interactor` / `selfInteraction` / `checker` 的子字段与顶层同名（`exe`、`args`、`env`、
 `timeLimitMs`、`memoryLimitMB`、`maxProcesses`、`trusted`），未指定的限额继承顶层值；
 `checker.trusted` 默认 `true`（校验器属于出题方提供的可信程序）。
+
+`selfInteraction.middle` 是可选中间程序（子字段同上，`trusted` 默认 `true`）：给出时两次运行
+不再直接互连，而是串联成 `exe.stdout → middle.stdin`、`middle.stdout → peer.stdin`；
+末段 stdout 落盘后回传，`pairMode` 变为 `selfInteractionChain`，中间程序结果在 `middle`。
 
 ---
 
@@ -179,8 +184,9 @@ print(res["exitCode"], res["timeMs"], res["memoryKB"])
 | `memoryKB` | 峰值内存（整棵进程树优先，口径见下） |
 | `stdout` / `stderr` | 输出内容，原生协议为 Base64，Node 层自动解码 |
 | `stdoutTruncated` / `stderrTruncated` | 是否触发 16 MB 捕获上限 |
-| `pairMode` | 双进程模式下为 `interactor` 或 `selfInteraction` |
+| `pairMode` | 双进程/链式模式下为 `interactor`、`selfInteraction` 或 `selfInteractionChain` |
 | `peer` | 双进程模式下第二个进程的结果，字段与本表一致 |
+| `middle` | 链式自交互题中中间程序的结果，字段与本表一致 |
 | `checker` | 请求了 `checker` 时存在，结构与本表一致（判定看 `checker.exitCode`） |
 | `error` | `ok=false` 时的原因描述 |
 
@@ -208,6 +214,15 @@ kernel.run({
   }
 });
 
+// 自交互题 + 中间程序：exe.stdout → middle.stdin，middle.stdout → peer.stdin
+kernel.run({
+  exe: 'player.exe',
+  selfInteraction: {
+    args0: ['0'], args1: ['1'],
+    middle: { exe: 'middle.exe', args: ['score.txt', 'message.txt'] }
+  }
+});
+
 // 构造题：先跑程序，再运行校验器
 const r = kernel.run({
   exe: 'player.exe',
@@ -218,6 +233,10 @@ const accepted = r.checker.exitCode === 0;
 
 双进程模式下两侧管道直接对接：`stdin` 字段被忽略，`stdout` 不再单独捕获（它已经流给对端），
 顶层字段描述第一个进程，第二个进程的结果在 `peer` 里。
+
+链式（给出 `middle`）时首段 stdout 同样流走，末段 stdout 落盘后回传到 `peer.stdout`；
+中间程序写出的判题结果（若使用 CliJudge 约定，即 `argv = (scoreFile, messageFile)`）
+由调用方自行读取。
 
 ---
 

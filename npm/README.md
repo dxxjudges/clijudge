@@ -74,6 +74,15 @@ kernel.run({
   selfInteraction: { args0: ['0'], args1: ['1'], env0: { ROLE: '0' }, env1: { ROLE: '1' } }
 });
 
+// Self-interaction with a middle program: exe.stdout -> middle.stdin -> peer.stdin
+kernel.run({
+  exe: 'program.exe',
+  selfInteraction: {
+    args0: ['0'], args1: ['1'],
+    middle: { exe: 'middle.exe', args: ['score.txt', 'message.txt'] }
+  }
+});
+
 // Constructive task: run the program, then verify its output file with a checker
 kernel.run({ exe: 'program.exe', checker: { exe: 'checker.exe', args: ['answer/1.out'] } });
 ```
@@ -82,6 +91,11 @@ kernel.run({ exe: 'program.exe', checker: { exe: 'checker.exe', args: ['answer/1
   program's `stdout` is not captured (it goes to the peer). Top-level fields describe
   the first process (`exe`), the second one is reported in `peer` (`pairMode` is
   `'interactor'` or `'selfInteraction'`).
+- `selfInteraction.middle` switches self-interaction into a linear chain:
+  `exe.stdout → middle.stdin`, `middle.stdout → peer.stdin`. The two `exe` runs no
+  longer talk to each other directly, `pairMode` becomes `'selfInteractionChain'`,
+  the middle program is reported in `middle` (defaults to `trusted: true`) and the
+  peer's `stdout` is captured in `peer.stdout` instead of being piped away.
 - `checker` runs only when the main sandbox did not fail (`ok === true`), with an empty
   stdin, in the same `cwd`. Exit code `0` means accepted, anything else is a rejection;
   the kernel just reports the result (`checker.exitCode`), scoring is up to the caller.
@@ -100,7 +114,8 @@ kernel.run({ exe: 'program.exe', checker: { exe: 'checker.exe', args: ['answer/1
 | `timeMs`, `memoryKB` | Measured time and peak memory |
 | `stdout`, `stderr` | Captured output (max 16 MB per stream) |
 | `stdoutTruncated`, `stderrTruncated` | Whether the 16 MB capture cap was hit |
-| `pairMode`, `peer` | Present in pair mode: mode name and the result of the second process |
+| `pairMode`, `peer` | Present in pair mode: mode name and the result of the second process (`'selfInteractionChain'` when a middle program is used) |
+| `middle` | Present in chained self-interaction: the middle program's result (`exitCode`, `signal`, `stderr`, ...) |
 | `checker` | Present when `checker` was requested: its result (`exitCode`, `signal`, `stdout`, ...) |
 
 `run()` is synchronous; `runAsync()` returns a Promise with the same result.

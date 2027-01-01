@@ -598,7 +598,8 @@ inline int cmdCount(const std::string& dataDir) {
 }
 
 // 应用题型相关可选参数 (-type/-subtask-mode/-answer-ext/-source-name/
-// -dependence/-interactor/-grader/-generator/-generator-exe); 出错时打印并返回 false
+// -dependence/-interactor/-grader/-generator/-generator-exe/-middle-code/-middle-exe);
+// 出错时打印并返回 false
 inline bool applyTypeOptions(json& updates,
                              const std::string& problemType,
                              const std::string& answerExt,
@@ -608,7 +609,9 @@ inline bool applyTypeOptions(json& updates,
                              const std::string& interactorFile,
                              const std::string& graderDir,
                              const std::string& generatorFile = "",
-                             const std::string& generatorExe = "") {
+                             const std::string& generatorExe = "",
+                             const std::string& middleCode = "",
+                             const std::string& middleExe = "") {
     if (!problemType.empty()) updates["problem_type"] = problemType;
     if (!answerExt.empty()) updates["answer_file_extension"] = answerExt;
     if (!sourceName.empty()) updates["source_file_name"] = sourceName;
@@ -683,6 +686,26 @@ inline bool applyTypeOptions(json& updates,
         }
         updates["generator_exe"] = fs::absolute(generatorExe).string();
     }
+    // 自交互题中间程序: 源码内嵌 (middle_code) 与外部可执行文件 (middle_exe) 互斥
+    if (!middleCode.empty()) {
+        if (!fs::exists(middleCode)) {
+            std::cerr << clijudge::lang::trf("problem.middle_code_not_found", "Middle program source not found: {0}", {middleCode}) << std::endl;
+            return false;
+        }
+        std::string code = readFileContent(middleCode);
+        if (code.empty()) {
+            std::cerr << clijudge::lang::trf("problem.middle_code_read_failed", "Failed to read middle program source: {0}", {middleCode}) << std::endl;
+            return false;
+        }
+        updates["middle_code"] = code;
+    }
+    if (!middleExe.empty()) {
+        if (!fs::exists(middleExe)) {
+            std::cerr << clijudge::lang::trf("problem.middle_exe_not_found", "Middle program executable not found: {0}", {middleExe}) << std::endl;
+            return false;
+        }
+        updates["middle_exe"] = fs::absolute(middleExe).string();
+    }
     return true;
 }
 
@@ -744,7 +767,9 @@ inline int cmdCreate(const std::string& dataDir, const std::string& title,
                      const std::string& generatorExe = "",
                      const std::string& ioMode = "",
                      const std::string& inputFile = "",
-                     const std::string& outputFile = "") {
+                     const std::string& outputFile = "",
+                     const std::string& middleCode = "",
+                     const std::string& middleExe = "") {
     ProblemStore store(dataDir);
     int id = store.create(title);
 
@@ -789,7 +814,7 @@ inline int cmdCreate(const std::string& dataDir, const std::string& title,
     // 题型相关选项 (在 compare 之后应用, -type 优先于 -compare 的强制回退)
     if (!applyTypeOptions(updates, problemType, answerExt, sourceName, subtaskMode,
                           dependenceJson, interactorFile, graderDir,
-                          generatorFile, generatorExe)) {
+                          generatorFile, generatorExe, middleCode, middleExe)) {
         store.deleteProblem(id);
         return 1;
     }
@@ -960,7 +985,9 @@ inline int cmdEdit(const std::string& dataDir, int id,
                     const std::string& generatorExe = "",
                     const std::string& ioMode = "",
                     const std::string& inputFile = "",
-                    const std::string& outputFile = "") {
+                    const std::string& outputFile = "",
+                    const std::string& middleCode = "",
+                    const std::string& middleExe = "") {
     ProblemStore store(dataDir);
 
     json updates;
@@ -1006,7 +1033,7 @@ inline int cmdEdit(const std::string& dataDir, int id,
     // 题型相关选项 (在 compare 之后应用, -type 优先于 -compare 的强制回退)
     if (!applyTypeOptions(updates, problemType, answerExt, sourceName, subtaskMode,
                           dependenceJson, interactorFile, graderDir,
-                          generatorFile, generatorExe)) {
+                          generatorFile, generatorExe, middleCode, middleExe)) {
         return 1;
     }
     // 文件 IO 选项

@@ -126,15 +126,24 @@ data/
 | `traditional` | 单进程运行，按 `compare_mode` 比对 `output_data`（配合任意 SPJ 即**构造题/输出校验题**：选手输出合法构造，由 SPJ 校验） |
 | `answers_only` | 不编译；提交目录或 `.zip` 作答包，逐文件比对同名答案 |
 | `interaction` | 选手与交互器双进程管道互通；交互器 stderr 支持 testlib 判定 |
-| `self_interaction` | **自交互题**：同一份选手可执行文件跑两份并互相管道通信 |
+| `self_interaction` | **自交互题**：同一份选手可执行文件跑两份并互相管道通信；可选中间程序串联两次运行 |
 | `communication` | 选手源码与 `grader_files` 合并编译成单一可执行文件，按 traditional 判定 |
 | `communication_exec` | 选手与 grader 分别编译，grader 为主进程自行启动选手 |
 
 `self_interaction` 约定：
 
 - 必须配合 `io_mode=file` 与 `input_file` / `output_file`（否则直接 `SE`）。
-- 每轮测试把输入写到选手工作目录的 `input_file`，两份进程角色分别以参数 `0` / `1` 及环境变量 `CLIJUDGE_ROLE=0/1` 区分，`0.stdout → 1.stdin`、`1.stdout → 0.stdin` 互通。
-- 判定从工作目录的 `output_file` 读取选手答案（文件缺失 → WA）；两侧状态取最差，时间/内存取最大值。
+- 每轮测试把输入写到选手工作目录的 `input_file`，两份进程角色分别以参数 `0` / `1` 及环境变量 `CLIJUDGE_ROLE=0/1` 区分。
+- **无中间程序**：`0.stdout → 1.stdin`、`1.stdout → 0.stdin` 双向互通。
+- **有中间程序**（`middle_code` 内嵌源码或 `middle_exe` 已编译文件）：改为线性链路
+  `0.stdout → 中间程序.stdin`、`中间程序.stdout → 1.stdin`，两份进程不再直接互连。
+  中间程序以 `argv = (scoreFile, messageFile)` 可信运行（可读题面数据、可写结果文件），
+  它写出的 `score` 即本测试点得分（`0` → WA，`0<score<满分` → PC，`≥满分` → AC，
+  提示信息取 `message`）；未写 `score` 时回退到下方最终输出判定。中间程序被沙箱异常终止
+  （超时 / 超内存 / 超进程 / 隔离失败）→ `IE`，正常退出但退出码非 0 不参与判定。
+- 判定从工作目录的 `output_file` 读取选手答案（缺失 → WA；有中间程序时若 `output_file`
+  不存在，则回退读第二份进程的 stdout），并按 `compare_mode` 走文本或 SPJ 判定。
+- 两侧选手进程状态取最差，时间/内存取最大值。
 
 ### 子任务
 
@@ -194,6 +203,8 @@ data/
 | `-grader` | 目录 | 递归内嵌目录下全部文件到 `grader_files` |
 | `-generator` | `.cpp/.c` 源码或程序 | 测试点生成器（源码内嵌 `generator_code`，否则 `generator_exe` 绝对路径） |
 | `-generator-exe` | 程序路径 | 直接指定生成器可执行文件 |
+| `-middle-code` | 源码文件 | 自交互题中间程序源码（内嵌 `middle_code`，评测前编译） |
+| `-middle-exe` | 程序路径 | 自交互题中间程序可执行文件（`middle_exe`） |
 
 **示例：**
 

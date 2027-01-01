@@ -98,6 +98,7 @@ function normalizeSide(side, encoding) {
 function normalize(res, encoding) {
   const out = normalizeSide(res, encoding);
   if (res.peer) out.peer = normalizeSide(res.peer, encoding);
+  if (res.middle) out.middle = normalizeSide(res.middle, encoding);
   if (res.checker) out.checker = normalizeSide(res.checker, encoding);
   if (res.pairMode) out.pairMode = res.pairMode;
   return out;
@@ -138,6 +139,15 @@ function buildRequest(options) {
  * @param {string[]} [options.selfInteraction.args1]
  * @param {Object<string,string>} [options.selfInteraction.env0]
  * @param {Object<string,string>} [options.selfInteraction.env1]
+ * @param {object} [options.selfInteraction.middle] 中间程序: 给出时改为链式
+ *        exe.stdout → middle.stdin, middle.stdout → peer.stdin（不再互连）
+ * @param {string} options.selfInteraction.middle.exe
+ * @param {string[]} [options.selfInteraction.middle.args]
+ * @param {Object<string,string>} [options.selfInteraction.middle.env]
+ * @param {number} [options.selfInteraction.middle.timeLimitMs]
+ * @param {number} [options.selfInteraction.middle.memoryLimitMB]
+ * @param {number} [options.selfInteraction.middle.maxProcesses]
+ * @param {boolean} [options.selfInteraction.middle.trusted=true]
  * @param {object} [options.checker]      主程序结束后运行的检查器（退出码 0 = 通过）
  * @param {string} options.checker.exe
  * @param {string[]} [options.checker.args]
@@ -147,7 +157,7 @@ function buildRequest(options) {
  *            sandboxError:boolean,seccompKilled:boolean,timeMs:number,
  *            memoryKB:number,stdout:string|Buffer,stderr:string|Buffer,
  *            stdoutTruncated:boolean,stderrTruncated:boolean,
- *            pairMode?:string,peer?:object,checker?:object}}
+ *            pairMode?:string,peer?:object,middle?:object,checker?:object}}
  */
 function run(options) {
   const req = buildRequest(options);
