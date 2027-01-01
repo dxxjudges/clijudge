@@ -35,8 +35,14 @@ if (process.platform === 'win32') {
     console.error('clijudge: no prebuilt binary for linux/' + process.arch + ' (supported: x64, arm64)');
     process.exit(1);
   }
+} else if (process.platform === 'darwin') {
+  // arm64 优先原生二进制; 缺失时回退 x64 (Apple Silicon 的 Rosetta 2 可运行)
+  const arm64 = path.join(root, 'prebuilds', 'macos-arm64', 'clijudge-macos-arm64.bin');
+  bin = process.arch === 'arm64' && fs.existsSync(arm64)
+    ? arm64
+    : path.join(root, 'prebuilds', 'macos', 'clijudge-macos.bin');
 } else {
-  console.error('clijudge: unsupported platform "' + process.platform + '" (supported: win32, linux, android)');
+  console.error('clijudge: unsupported platform "' + process.platform + '" (supported: win32, linux, android, darwin)');
   process.exit(1);
 }
 
@@ -51,6 +57,9 @@ if (!process.env.CLIJUDGE_DATA_DIR) {
   if (process.platform === 'win32') {
     const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     process.env.CLIJUDGE_DATA_DIR = path.join(base, 'clijudge', 'data');
+  } else if (process.platform === 'darwin') {
+    process.env.CLIJUDGE_DATA_DIR = path.join(
+      os.homedir(), 'Library', 'Application Support', 'clijudge', 'data');
   } else {
     const base = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
     process.env.CLIJUDGE_DATA_DIR = path.join(base, 'clijudge', 'data');

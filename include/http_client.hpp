@@ -2,7 +2,7 @@
 #define CLIJUDGE_HTTP_CLIENT_H
 
 // http_client.hpp
-// 自包含 HTTP/HTTPS GET 客户端 (仅 POSIX: Linux / Android/Termux)
+// 自包含 HTTP/HTTPS GET 客户端 (仅 POSIX: Linux / macOS / Android/Termux)
 //
 // 设计目标: 消除 displaylang 联网下载对外部命令 `curl` 的依赖, 保持仓库
 // "零外部依赖"。实现方式:
@@ -70,7 +70,14 @@ inline SslApi& sslApi() {
     static bool tried = false;
     if (tried) return api;
     tried = true;
-    const char* cands[] = {"libssl.so.3", "libssl.so", "libssl.so.1.1", nullptr};
+    // Linux: libssl.so*；macOS: dylib（系统 LibreSSL / Homebrew OpenSSL 3）
+    const char* cands[] = {
+        "libssl.so.3", "libssl.so", "libssl.so.1.1",
+        "libssl.3.dylib", "libssl.dylib",
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        nullptr
+    };
     for (int i = 0; cands[i]; i++) {
         api.h = dlopen(cands[i], RTLD_NOW | RTLD_GLOBAL);
         if (api.h) break;

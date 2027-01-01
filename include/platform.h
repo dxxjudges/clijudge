@@ -2,7 +2,7 @@
 #define CLIJUDGE_PLATFORM_H
 
 // platform.h
-// 跨平台基础工具（Windows / Linux）
+// 跨平台基础工具（Windows / Linux / macOS）
 
 #include <string>
 #include <ctime>
@@ -28,6 +28,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h> // _NSGetExecutablePath
+#endif
 #endif
 
 namespace clijudge {
@@ -59,6 +62,17 @@ inline std::string exeDir() {
     // 路径 ≥ MAX_PATH 时返回 nSize 且不写 NUL → 必须同时要求 n < MAX_PATH
     if (n > 0 && n < MAX_PATH) {
         return fs::path(buf).parent_path().string();
+    }
+    return ".";
+#elif defined(__APPLE__)
+    // macOS 没有 /proc/self/exe，用 _NSGetExecutablePath 取自身路径
+    char buf[4096];
+    uint32_t size = (uint32_t)sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) == 0) {
+        std::error_code ec;
+        fs::path p = fs::weakly_canonical(fs::path(buf), ec);
+        if (ec) p = fs::path(buf);
+        return p.parent_path().string();
     }
     return ".";
 #else

@@ -229,6 +229,8 @@
           <option value="windows-arm64">Windows ARM64 (.exe)</option>
           <option value="linux-x64">Linux x64 (.bin)</option>
           <option value="linux-arm64">Linux ARM64 (.bin)</option>
+          <option value="macos-x64">macOS x64 (.bin)</option>
+          <option value="macos-arm64">macOS ARM64 (.bin)</option>
           <option value="android-arm64">Android ARM64 (Termux)</option>
           <option value="all">查看全部版本</option>
         </select>
@@ -248,7 +250,7 @@
     <div class="grid g2 reveal">
       <div class="card">
         <h3>如何编译 CliJudge？</h3>
-        <p>推荐 <code>npm install -g clijudge</code> 一键安装（需 Node.js ≥ 14，含双平台预编译二进制）；或在 <a href="https://github.com/dxxjudges/clijudge/releases/latest" target="_blank" rel="noopener" style="color: var(--accent-2);">Releases</a> 下载预编译二进制（<code>clijudge.exe</code> / <code>clijudge-linux.bin</code>）。需要自行编译时，使用 CMake：</p>
+        <p>推荐 <code>npm install -g clijudge</code> 一键安装（需 Node.js ≥ 14，含 Windows / Linux / macOS / Termux 预编译二进制）；或在 <a href="https://github.com/dxxjudges/clijudge/releases/latest" target="_blank" rel="noopener" style="color: var(--accent-2);">Releases</a> 下载预编译二进制（<code>clijudge.exe</code> / <code>clijudge-linux.bin</code> / <code>clijudge-macos.bin</code>）。需要自行编译时，使用 CMake：</p>
         <div class="code-block" style="margin-top: 12px;">
           <div class="bar"><i></i><i></i><i></i></div>
           <pre><code>mkdir build
@@ -268,6 +270,12 @@ cmake --build .</code></pre>
         <div class="code-block" style="margin-top: 12px;">
           <div class="bar"><i></i><i></i><i></i></div>
           <pre><code>g++ -std=c++17 -O2 -Wall -I include \
+  -o clijudge src/main.cpp</code></pre>
+        </div>
+        <p style="margin-top: 12px;">macOS 同样无额外链接参数（Seatbelt 的 <code>sandbox_init</code> 属 libSystem，Xcode CLT 自带 clang++）：</p>
+        <div class="code-block" style="margin-top: 12px;">
+          <div class="bar"><i></i><i></i><i></i></div>
+          <pre><code>clang++ -std=c++17 -O2 -Wall -I include \
   -o clijudge src/main.cpp</code></pre>
         </div>
       </div>
@@ -377,7 +385,7 @@ clijudge.exe problem import problem_1.json</code></pre>
 <footer>
   <div class="wrap">
     <a class="brand" href="index.html"><img class="logo" src="logo.svg" alt="" width="30" height="30"> CliJudge</a>
-    <p style="margin-top: 12px;">Windows / Linux 双平台命令行评测系统 · 开源 · MIT License</p>
+    <p style="margin-top: 12px;">Windows / Linux / macOS 三平台命令行评测系统 · 开源 · MIT License</p>
     <p style="margin-top: 8px; display: flex; gap: 24px; justify-content: center; flex-wrap: wrap;">
       <a href="https://github.com/dxxjudges/clijudge" target="_blank" rel="noopener" style="color: var(--accent-2);">GitHub</a>
       <a href="https://github.com/dxxjudges/clijudge/releases/latest" target="_blank" rel="noopener" style="color: var(--accent-2);">下载</a>
@@ -430,6 +438,8 @@ clijudge.exe problem import problem_1.json</code></pre>
     'windows-arm64': { file: 'clijudge-windows-arm64.exe', label: 'Windows ARM64', note: '适用于 Windows on ARM（ARM64），下载后直接运行。' },
     'linux-x64':     { file: 'clijudge-linux.bin',         label: 'Linux x64',     note: '适用于 glibc x64；下载后 mv clijudge-linux.bin clijudge && chmod +x clijudge。' },
     'linux-arm64':   { file: 'clijudge-linux-arm64.bin',   label: 'Linux ARM64',   note: '适用于 glibc ARM64；下载后 mv clijudge-linux-arm64.bin clijudge && chmod +x clijudge。' },
+    'macos-x64':     { file: 'clijudge-macos.bin',         label: 'macOS x64',     note: '适用于 macOS 11+（Intel）；下载后 mv clijudge-macos.bin clijudge && chmod +x clijudge。' },
+    'macos-arm64':   { file: 'clijudge-macos-arm64.bin',   label: 'macOS ARM64',   note: '适用于 macOS 11+（Apple Silicon）；下载后 mv clijudge-macos-arm64.bin clijudge && chmod +x clijudge。' },
     'android-arm64': { file: 'clijudge-android-arm64.bin', label: 'Android ARM64', note: '适用于 Android Termux（arm64）；下载后 chmod +x 运行。' }
   };
   var DEFAULT_PREFIX = 'https://ghproxy.net';
@@ -457,7 +467,7 @@ clijudge.exe problem import problem_1.json</code></pre>
     if (isAndroid) return { key: 'android-arm64', note: '' };
     if (isWindows) return { key: isArm ? 'windows-arm64' : 'windows-x64', note: '' };
     if (isLinux) return { key: isArm ? 'linux-arm64' : 'linux-x64', note: '' };
-    if (isMac) return { key: 'all', note: 'macOS 暂无预编译版本，请查看全部 Release 或从源码编译。' };
+    if (isMac) return { key: isArm ? 'macos-arm64' : 'macos-x64', note: '' };
     return { key: 'all', note: '未能识别当前系统，请手动选择对应平台版本。' };
   }
 

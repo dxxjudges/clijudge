@@ -34,17 +34,37 @@
 //   6. 进程数: maxProcesses==1 时 seccomp 拒绝创建进程；其余按进程组轮询
 //   7. 126/127 统一视为沙箱安装失败 → SANDBOX_ERROR（与 Windows 侧一致）
 //
-// 文件 IO（双平台）:
+// macOS 安全特性:
+//   1. Seatbelt（sandbox_init + SBPL）: 以 (deny default) 为起点，只放行
+//      系统只读路径 / 程序自身可执行文件 / workingDir 与 TMPDIR 读写；
+//      默认 (deny network*) 封网；maxProcesses==1 时不放行 process-fork
+//      —— 对应 Linux 的只读根 + seccomp + 空网卡
+//   2. 资源限制: setrlimit(CPU/DATA/STACK/FSIZE/CORE) 兜底 + 父进程 10ms 轮询
+//      proc_pid_rusage(ri_phys_footprint) 判 MLE、proc_listpids(PROC_PGID_ONLY)
+//      判进程数，超限整组 SIGKILL
+//   3. 内存口径为单进程 phys_footprint（meta.mem_scope=process），无 cgroup 等价物；
+//      不设置 RLIMIT_AS —— dyld 共享缓存占用巨大虚拟地址空间，设了会让正常程序
+//      无法加载（改为 RLIMIT_DATA + 轮询）
+//   4. untrusted fail-closed: Seatbelt 安装失败 → 子进程 _exit(126) → SANDBOX_ERROR；
+//      预检失败（宿主已被沙箱包裹等）直接拒跑，受限环境可用
+//      CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1 降级为仅 rlimit + 轮询（level 0）
+//   5. 126/127 统一视为沙箱安装失败 → SANDBOX_ERROR（与其它平台一致）
+//
+// 文件 IO（三平台）:
 //   sandbox_run(..., fileMounts) 把主机文件/目录以只读方式放到 workingDir 下的
 //   相对路径（如 "data/1.in"），程序直接按相对路径打开即可。Linux 用
-//   bind mount + remount ro；Windows 无挂载命名空间，复制到目标并置只读属性
+//   bind mount + remount ro；Windows 无挂载命名空间，复制到目标并置只读属性；
+//   macOS 建符号链接指向主机原件，写保护由 SBPL 只放行 file-read* 保证
 //   （原始文件不会被程序修改）。相对路径拒绝 ".."、绝对路径与符号链接逃逸。
 //
 // 编译: g++ -O2 -static -o clijudge src/main.cpp -lpsapi -luserenv (仅 Windows 需链接库)
+//       macOS: clang++ -std=c++17 -O2 -I include -o clijudge src/main.cpp
+//              （sandbox_init 属 libSystem，无需额外 -l 参数）
 // 用法: 通过 main.cpp 调用 sandbox_run() 函数
 //
-// 结构说明: Windows / Linux 实现以 #ifdef 分支并列（spawn、隔离、轮询等
-// 平台强相关逻辑各自实现）；仅平台无关部分（元数据写入）提取为公共段。
+// 结构说明: Windows / Linux / macOS 实现以 #ifdef 分支并列（spawn、隔离、
+// 轮询等平台强相关逻辑各自实现）；POSIX 公共底座（结果结构、路径解析、
+// 最小环境、文件映射准备、元数据写入、诊断埋点）由 Linux/macOS 共用。
 
 #include <string>
 #include <vector>
@@ -95,7 +115,7 @@ inline void ensureMetaPath(const char* path);
 // 平台各自实现：同目录临时文件原子替换（避免半截 JSON 被上层读到）
 inline bool replaceFileAtomic(const char* tmp, const char* dst);
 
-// 写入评测元数据 JSON（公共实现，双平台共用）
+// 写入评测元数据 JSON（公共实现，三平台共用）
 // signal 字段做 JSON 转义，防止引号/反斜杠破坏元数据。
 // extraFields 为可选附加片段（以逗号开头，如 ",\"sandbox\":{...}"），
 // 上层按需读取，旧版本忽略未知字段。
@@ -1143,7 +1163,13 @@ inline SandboxResult sandbox_run(
 
 } // namespace clijudge
 
-#else // ────────────────────────── Linux / POSIX 分支 ──────────────────────────
+#elif defined(__linux__) || defined(__APPLE__)
+// ────────────────── POSIX 公共底座（Linux / macOS 共用）──────────────────
+// 仅放跨这两个平台一致的实现（结果结构、路径解析、最小环境、原子写元数据、
+// 文件映射准备、诊断埋点）；隔离与资源限制按平台各自实现，见后文分支。
+// 若编译器/平台既非 Linux 也非 macOS（如 FreeBSD），本头文件两侧分支都不
+// 命中，sandbox_runner.hpp 退化为「无 sandbox_run 定义」——请改用 Windows
+// 或 Linux/macOS 构建。
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -1151,18 +1177,8 @@ inline SandboxResult sandbox_run(
 #include <errno.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
-#include <sched.h>
-#include <sys/syscall.h>
-#include <sys/prctl.h>
-#include <sys/mount.h>
-#include <dirent.h>
-#include <linux/seccomp.h>
-#include <linux/filter.h>
-#include <linux/audit.h>
-#include <linux/capability.h>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -1172,9 +1188,26 @@ inline SandboxResult sandbox_run(
 #include <cstring>
 #include <filesystem>
 
+#if defined(__APPLE__)
+#include <sandbox.h>     // sandbox_init / SBPL（属 libSystem）
+#include <libproc.h>     // proc_pid_rusage / proc_listpids
+#include <mach/mach.h>
+#else
+#include <sys/statfs.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <sys/prctl.h>
+#include <sys/mount.h>
+#include <dirent.h>
+#include <linux/seccomp.h>
+#include <linux/filter.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+
 // glibc 暴露 wait4（可拿到单个子进程的 rusage），但 -std=c++17 严格模式下
 // <sys/wait.h> 不声明它，这里手动声明（musl/glibc 均导出该符号）。
 extern "C" pid_t wait4(pid_t pid, int* wstatus, int options, struct rusage* rusage);
+#endif
 
 namespace clijudge {
 
@@ -1246,6 +1279,7 @@ inline bool replaceFileAtomic(const char* tmp, const char* dst) {
 }
 
 // ── 读取 /proc/<pid>/status 的 VmHWM（峰值 RSS, kB）─────────
+#if defined(__linux__)
 inline size_t readVmHwmKB(pid_t pid) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
@@ -1262,6 +1296,7 @@ inline size_t readVmHwmKB(pid_t pid) {
     fclose(f);
     return kb;
 }
+#endif // __linux__ (readVmHwmKB)
 
 // ── 构造子进程最小白名单环境（语义对齐 Windows buildMinEnvBlock）──
 // 子进程不应继承父进程完整环境变量（可能含 API 密钥等敏感值）。
@@ -1294,6 +1329,103 @@ inline std::vector<std::string> buildMinEnv(const std::vector<std::string>& extr
     return entries;
 }
 
+// ── 诊断埋点: 设置 CLIJUDGE_SANDBOX_DEBUG=<file> 时记录沙箱失败点 ──────
+// 裸 write + 栈上缓冲：fork 后子进程、多线程父进程下均可安全调用。
+inline void sbxDebugAppend(const char* s, size_t n) {
+    const char* path = getenv("CLIJUDGE_SANDBOX_DEBUG");
+    if (!path || !path[0]) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    while (n > 0) {
+        ssize_t w = write(fd, s, n);
+        if (w <= 0) break;
+        s += w;
+        n -= (size_t)w;
+    }
+    close(fd);
+}
+inline void sbxDebugLog(const char* site, int err, int level) {
+    char buf[224];
+    size_t i = 0;
+    auto app = [&](const char* s) { while (*s && i < sizeof(buf) - 24) buf[i++] = *s++; };
+    auto appi = [&](int x) {
+        char t[16];
+        int n = 0;
+        unsigned int u;
+        if (x < 0) { buf[i++] = '-'; u = (unsigned int)(-(long long)x); }
+        else u = (unsigned int)x;
+        if (u == 0) t[n++] = '0';
+        while (u && n < 15) { t[n++] = (char)('0' + u % 10); u /= 10; }
+        while (n) buf[i++] = t[--n];
+    };
+    app("sbx-FAIL site=");
+    app(site);
+    app(" errno=");
+    appi(err);
+    app(" level=");
+    appi(level);
+    app("\n");
+    sbxDebugAppend(buf, i);
+}
+
+// ── 文件 IO 映射目标（父进程内构建，子进程只读）────────────────
+// host:   主机路径（Linux bind 源 / macOS 链接目标）
+// target: workingDir 内的绝对目标路径
+struct SbxFioMount {
+    std::string host;
+    std::string target;
+};
+
+// ── 文件 IO: 在 workDir 内逐级创建目录，拒绝符号链接组件 ─────
+// 防止工作目录中预置的 "data -> /etc" 之类链接把创建/挂载导向沙箱外。
+inline bool sbxMakeDirTreeUnder(const std::string& baseReal, const std::string& rel,
+                                std::string& out) {
+    std::string cur = baseReal;
+    size_t pos = 0;
+    while (true) {
+        size_t sep = rel.find('/', pos);
+        bool last = (sep == std::string::npos);
+        std::string comp = rel.substr(pos, last ? std::string::npos : sep - pos);
+        cur += "/" + comp;
+        struct stat st;
+        if (lstat(cur.c_str(), &st) != 0) {
+            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+        } else if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+            return false;
+        }
+        if (last) break;
+        pos = sep + 1;
+    }
+    out = cur;
+    return true;
+}
+
+// ── 文件 IO: 为文件型映射准备父目录与占位目标文件 ─────────────
+// bind mount 文件要求目标已存在；占位必须是普通文件（拒绝链接/目录）。
+inline bool sbxPrepareFileUnder(const std::string& baseReal, const std::string& rel,
+                                std::string& out) {
+    size_t sep = rel.rfind('/');
+    std::string parentRel = (sep == std::string::npos) ? std::string() : rel.substr(0, sep);
+    std::string leaf = (sep == std::string::npos) ? rel : rel.substr(sep + 1);
+    std::string dir = baseReal;
+    if (!parentRel.empty() && !sbxMakeDirTreeUnder(baseReal, parentRel, dir)) return false;
+    std::string target = dir + "/" + leaf;
+    struct stat st;
+    if (lstat(target.c_str(), &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            if (unlink(target.c_str()) != 0) return false;
+        } else if (!S_ISREG(st.st_mode)) {
+            return false;
+        }
+    }
+    int fd = open(target.c_str(), O_WRONLY | O_CREAT, 0644);
+    if (fd < 0) return false;
+    close(fd);
+    out = target;
+    return true;
+}
+
+#if defined(__linux__)
 // ── 统计目标进程组内的进程数（maxProcesses 轮询实现）──────────
 inline size_t countPgidProcs(pid_t pgid) {
     DIR* d = opendir("/proc");
@@ -1574,44 +1706,7 @@ inline bool writeProcFile(const char* path, const char* s) {
     return ok;
 }
 
-// ── 诊断埋点: 设置 CLIJUDGE_SANDBOX_DEBUG=<file> 时记录沙箱失败点与
-//    命名空间阶梯选择 (裸 write, fork 后/多线程父进程下也安全) ────────
-inline void sbxDebugAppend(const char* s, size_t n) {
-    const char* path = getenv("CLIJUDGE_SANDBOX_DEBUG");
-    if (!path || !path[0]) return;
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
-    while (n > 0) {
-        ssize_t w = write(fd, s, n);
-        if (w <= 0) break;
-        s += w;
-        n -= (size_t)w;
-    }
-    close(fd);
-}
-inline void sbxDebugLog(const char* site, int err, int level) {
-    char buf[224];
-    size_t i = 0;
-    auto app = [&](const char* s) { while (*s && i < sizeof(buf) - 24) buf[i++] = *s++; };
-    auto appi = [&](int x) {
-        char t[16];
-        int n = 0;
-        unsigned int u;
-        if (x < 0) { buf[i++] = '-'; u = (unsigned int)(-(long long)x); }
-        else u = (unsigned int)x;
-        if (u == 0) t[n++] = '0';
-        while (u && n < 15) { t[n++] = (char)('0' + u % 10); u /= 10; }
-        while (n) buf[i++] = t[--n];
-    };
-    app("sbx-FAIL site=");
-    app(site);
-    app(" errno=");
-    appi(err);
-    app(" level=");
-    appi(level);
-    app("\n");
-    sbxDebugAppend(buf, i);
-}
+// ── 诊断埋点: 记录 /proc/self/attr/current（AppArmor 等 LSM 标签）────
 inline void sbxDebugAttr(const char* tag, int level) {
     const char* path = getenv("CLIJUDGE_SANDBOX_DEBUG");
     if (!path || !path[0]) return;
@@ -1668,61 +1763,7 @@ inline int probeSandboxCaps() {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 3;
 }
 
-// ── 文件 IO: 在 workDir 内逐级创建目录，拒绝符号链接组件 ─────
-// 防止工作目录中预置的 "data -> /etc" 之类链接把创建/挂载导向沙箱外。
-inline bool sbxMakeDirTreeUnder(const std::string& baseReal, const std::string& rel,
-                                std::string& out) {
-    std::string cur = baseReal;
-    size_t pos = 0;
-    while (true) {
-        size_t sep = rel.find('/', pos);
-        bool last = (sep == std::string::npos);
-        std::string comp = rel.substr(pos, last ? std::string::npos : sep - pos);
-        cur += "/" + comp;
-        struct stat st;
-        if (lstat(cur.c_str(), &st) != 0) {
-            if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
-        } else if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
-            return false;
-        }
-        if (last) break;
-        pos = sep + 1;
-    }
-    out = cur;
-    return true;
-}
-
-// ── 文件 IO: 为文件型映射准备父目录与占位目标文件 ─────────────
-// bind mount 文件要求目标已存在；占位必须是普通文件（拒绝链接/目录）。
-inline bool sbxPrepareFileUnder(const std::string& baseReal, const std::string& rel,
-                                std::string& out) {
-    size_t sep = rel.rfind('/');
-    std::string parentRel = (sep == std::string::npos) ? std::string() : rel.substr(0, sep);
-    std::string leaf = (sep == std::string::npos) ? rel : rel.substr(sep + 1);
-    std::string dir = baseReal;
-    if (!parentRel.empty() && !sbxMakeDirTreeUnder(baseReal, parentRel, dir)) return false;
-    std::string target = dir + "/" + leaf;
-    struct stat st;
-    if (lstat(target.c_str(), &st) == 0) {
-        if (S_ISLNK(st.st_mode)) {
-            if (unlink(target.c_str()) != 0) return false;
-        } else if (!S_ISREG(st.st_mode)) {
-            return false;
-        }
-    }
-    int fd = open(target.c_str(), O_WRONLY | O_CREAT, 0644);
-    if (fd < 0) return false;
-    close(fd);
-    out = target;
-    return true;
-}
-
 // ── fork/clone 子进程初始化上下文（父进程内构建, 子进程只读）──────
-struct SbxFioMount {
-    std::string host;    // 主机路径（bind 源）
-    std::string target;  // workingDir 内的绝对目标路径
-};
-
 struct LinuxChildCtx {
     int level = 0;               // 2=完整命名空间 1=user+mnt 0=普通 fork
     std::string workDirReal;     // canonical 后的可写绑定路径
@@ -2304,12 +2345,499 @@ inline SandboxResult sandbox_run(
     return result;
 }
 
+#elif defined(__APPLE__)
+// ──────────────────────────── macOS 分支 ────────────────────────────
+// 隔离方案: Seatbelt（sandbox_init + SBPL）做「能力」限制，
+//           setrlimit + 父进程轮询做「资源」限制。
+//
+// 与 Linux 分支的对应关系（对外语义保持一致）:
+//   只读根 + 挂载命名空间  → SBPL (deny default) + 白名单 (subpath ...)
+//   seccomp 拒绝 socket    → SBPL (deny network*)
+//   seccomp 拒绝 fork      → maxProcesses==1 时不放行 process-fork
+//   cgroup / VmHWM 内存    → proc_pid_rusage(ri_phys_footprint) 轮询
+//   进程组计数             → proc_listpids(PROC_PGID_ONLY)
+//   RLIMIT_CPU/FSIZE/CORE  → 完全相同（另加 RLIMIT_DATA/STACK 兜底）
+//
+// 不设置 RLIMIT_AS: dyld 共享缓存占用的虚拟地址空间远超常见内存限制，
+// 设了会让正常程序连动态库都加载不了；内存判定以 phys_footprint 轮询为准。
+
+// 屏蔽 sandbox_init 的 deprecated 告警（10.8 起标注 deprecated，但仍可用）
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
+// ── 进程内存采样: 物理足迹 phys_footprint（字节 → kB）─────────
+// 口径与 Windows PeakProcessMemoryUsed / Linux VmHWM 可比；
+// 进程已退出时 proc_pid_rusage 失败 → 返回 0（峰值由轮询保存）。
+inline size_t readPhysFootprintKB(pid_t pid) {
+    struct rusage_info_v2 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage((int)pid, RUSAGE_INFO_V2, (rusage_info_t*)&ri) != 0) return 0;
+    return (size_t)(ri.ri_phys_footprint / 1024);
+}
+
+// ── 统计目标进程组内的进程数（proc_listpids PROC_PGRP_ONLY）────
+// 与 Linux 的 /proc 扫描同义: 线程不计入，只数进程。
+#ifndef PROC_PGRP_ONLY
+#define PROC_PGRP_ONLY 2 // 老 SDK 缺失时的固定值（libproc.h 中恒为 2）
+#endif
+inline size_t countPgidProcs(pid_t pgid) {
+    pid_t buf[1024];
+    int n = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, buf, (int)sizeof(buf));
+    if (n <= 0) return 0;
+    return (size_t)n / sizeof(pid_t);
+}
+
+// ── 诊断: 记录一段文本（profile 生成/安装错误等，无 errno 语义）──
+inline void sbxDebugNote(const char* tag, const char* msg) {
+    const char* path = getenv("CLIJUDGE_SANDBOX_DEBUG");
+    if (!path || !path[0] || !msg) return;
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "sbx-NOTE tag=%s msg=%s\n", tag, msg);
+    if (n > 0) sbxDebugAppend(buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+}
+
+// ── SBPL 字符串字面量转义 ────────────────────────────────
+inline std::string sbplQuote(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    out += '"';
+    return out;
+}
+
+// ── 生成 Seatbelt profile (SBPL) ──────────────────────────
+// exePath:  允许多次 exec 的那个可执行文件（literal，防跳到别的程序）
+// workDir:  可写工作目录；tmpDir: 可写临时目录
+// allowFork: false → 拒绝 process-fork（对齐 maxProcesses==1）
+// fioMounts: 文件 IO 映射的主机路径（只放行 file-read*，写入被拒）
+inline std::string buildSeatbeltProfile(const std::string& exePath,
+                                        const std::string& workDir,
+                                        const std::string& tmpDir,
+                                        bool allowFork,
+                                        const std::vector<SbxFioMount>& fioMounts) {
+    std::string p;
+    p.reserve(2048);
+    p += "(version 1)\n";
+    p += "(deny default)\n";              // 未显式放行的一律拒绝（fail-closed 基线）
+    p += "(deny network*)\n";             // 对应 Linux 空网卡 + seccomp 拒 socket
+    p += "(allow process-info* (target self))\n";
+    p += "(allow signal (target self))\n";
+    p += "(allow sysctl-read)\n";         // uname / hw.ncpu 等只读探测
+    p += "(allow file-read-metadata)\n";  // stat/lstat: 不含内容读取
+    // 系统只读路径（dyld / libc / 框架 / 工具链 / 证书 / 时区 / 系统数据库）
+    static const char* kSysRead[] = {
+        "/usr/lib", "/usr/share", "/usr/bin", "/usr/sbin", "/usr/local",
+        "/usr/include", "/bin", "/sbin", "/System", "/Library",
+        "/opt/homebrew", "/private/var/db", "/private/var/db/dyld",
+        "/private/var/db/timezone", "/private/etc", "/dev",
+    };
+    p += "(allow file-read*\n";
+    p += "  (literal " + sbplQuote(exePath) + ")\n";
+    for (const char* d : kSysRead) p += "  (subpath " + sbplQuote(d) + ")\n";
+    for (const auto& m : fioMounts) p += "  (subpath " + sbplQuote(m.host) + ")\n";
+    p += ")\n";
+    // 可写区域: 工作目录 + 临时目录（含 /private/var/folders 下的每用户 TMPDIR）
+    p += "(allow file-read* file-write*\n";
+    if (!workDir.empty()) p += "  (subpath " + sbplQuote(workDir) + ")\n";
+    if (!tmpDir.empty()) p += "  (subpath " + sbplQuote(tmpDir) + ")\n";
+    p += "  (subpath \"/private/tmp\")\n";
+    p += "  (subpath \"/private/var/tmp\")\n";
+    p += "  (subpath \"/private/var/folders\")\n";
+    p += ")\n";
+    // 设备写入（stdout/stderr 重定向到 /dev/null 等常见用法）
+    p += "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\")"
+         " (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n";
+    // 自身可执行文件: profile 在 exec 之前生效，不放行则 execve 直接被拒
+    p += "(allow process-exec (literal " + sbplQuote(exePath) + "))\n";
+    if (allowFork) {
+        p += "(allow process-fork)\n";
+        // 解释器/编译器等可信侧需要 exec 子程序；进程数仍由父进程轮询约束
+        p += "(allow process-exec)\n";
+    }
+    return p;
+}
+
+// ── Seatbelt 可用性预检（每进程一次）────────────────────────
+// 用最小 profile 起一个探测子进程: 成功 → 可用。
+// 宿主已被上游沙箱包裹 / 平台裁剪过 seatbelt 时会失败，此时 untrusted 严格
+// 模式直接拒跑（fail-closed），受限环境可用 CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1
+// 显式降级为「仅 rlimit + 轮询」。
+inline bool probeSeatbelt() {
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        char* err = nullptr;
+        int rc = sandbox_init("(version 1)\n(deny default)\n(allow file-read-metadata)\n",
+                              0, &err);
+        if (err) sandbox_free_error(err);
+        _exit(rc == 0 ? 0 : 1);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid) return false;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+// ── 文件 IO: 用符号链接把主机文件/目录映射到 workDir 内 ─────────
+// macOS 没有挂载命名空间，无法 bind mount；这里让目标路径成为指向主机原件的
+// 符号链接，程序按相对路径（如 "data/1.in"）打开即可。写保护由 SBPL 保证:
+// profile 只对该主机路径放行 file-read*，file-write* 一律拒绝 —— 主机原件
+// 永远不会被程序修改（链接本身位于可写的 workDir 内）。
+inline bool sbxLinkMountUnder(const std::string& baseReal, const std::string& rel,
+                              const std::string& hostAbs) {
+    size_t sep = rel.rfind('/');
+    std::string parentRel = (sep == std::string::npos) ? std::string() : rel.substr(0, sep);
+    std::string leaf = (sep == std::string::npos) ? rel : rel.substr(sep + 1);
+    std::string dir = baseReal;
+    if (!parentRel.empty() && !sbxMakeDirTreeUnder(baseReal, parentRel, dir)) return false;
+    std::string target = dir + "/" + leaf;
+    struct stat st;
+    if (lstat(target.c_str(), &st) == 0) {
+        // 上一次运行留下的链接/占位文件: 只删这两类，目录不删（防误删）
+        if (!S_ISLNK(st.st_mode) && !S_ISREG(st.st_mode)) return false;
+        if (unlink(target.c_str()) != 0) return false;
+    }
+    return symlink(hostAbs.c_str(), target.c_str()) == 0;
+}
+
+// ── 主运行函数（签名与 Windows / Linux 分支一致）────────────────
+// io/workingDir/extraEnv/outputLimitBytes/trusted/fileMounts 语义与其它平台一致。
+inline SandboxResult sandbox_run(
+    unsigned int timeLimitMs,
+    size_t memLimitMB,
+    unsigned int maxProcesses,
+    const char* metaFile,
+    const char* exePath,
+    const std::vector<std::string>& args = {},
+    bool fileIoMode = false,
+    const SandboxStdio* io = nullptr,
+    const std::string& workingDir = "",
+    const std::vector<std::string>& extraEnv = {},
+    size_t outputLimitBytes = 0,
+    bool trusted = false,
+    const std::vector<SandboxFileMount>& fileMounts = {}
+) {
+    SandboxResult result = { 0, 0, 0, "null", false };
+    (void)fileIoMode;
+
+    const size_t memLimitKB = memLimitMB * 1024;
+    // RLIMIT_DATA/STACK 留出富余，作为轮询间隙内疯狂分配的主机保护兜底；
+    // 精确的 MLE 判定仍以 phys_footprint 轮询为准（见上文不设 RLIMIT_AS 的说明）。
+    const rlim_t dataBackstopBytes =
+        memLimitMB > 0 ? (rlim_t)memLimitMB * 1024 * 1024 * 2 : (rlim_t)0;
+    const rlim_t stackLimitBytes =
+        memLimitMB > 0 ? (rlim_t)memLimitMB * 1024 * 1024 : (rlim_t)0;
+
+    // ── fork 前在父进程内构建 argv/envp/profile ────────────
+    // fork 后子进程只做 open/dup2/chdir/setrlimit/sandbox_init/execve 等
+    // 系统调用，不在子进程里触碰分配器（多线程评测下会死锁）。
+    std::string resolved = resolveInPath(exePath);
+    {
+        // Seatbelt 按绝对路径匹配，且子进程会 chdir，故先转绝对路径
+        std::error_code ec;
+        std::string abs = std::filesystem::absolute(resolved, ec).string();
+        if (!ec && !abs.empty() && abs[0] == '/') resolved = abs;
+    }
+
+    std::vector<std::string> storage;
+    storage.reserve(1 + args.size());
+    storage.push_back(resolved);
+    storage.insert(storage.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(storage.size() + 1);
+    for (auto& s : storage) argv.push_back(&s[0]);
+    argv.push_back(nullptr);
+
+    std::vector<std::string> envStorage = buildMinEnv(extraEnv);
+    std::vector<char*> envp;
+    envp.reserve(envStorage.size() + 1);
+    for (auto& s : envStorage) envp.push_back(&s[0]);
+    envp.push_back(nullptr);
+
+    // ── 工作目录 / 临时目录规范化 ─────────────────────────
+    std::string workDirReal, tmpDirReal;
+    {
+        std::error_code ec;
+        if (!workingDir.empty()) {
+            workDirReal = std::filesystem::weakly_canonical(workingDir, ec).string();
+            if (ec) workDirReal = workingDir;
+        }
+        const char* tmpEnv = getenv("TMPDIR");
+        tmpDirReal = std::filesystem::weakly_canonical(
+            std::string((tmpEnv && tmpEnv[0]) ? tmpEnv : "/tmp"), ec).string();
+        if (ec) tmpDirReal.clear();
+    }
+
+    // ── 文件 IO: 父进程内完成路径校验与链接建立 ─────────────
+    std::vector<SbxFioMount> fioMounts;
+    if (!fileMounts.empty()) {
+        if (workDirReal.empty()) {
+            sbxDebugLog("fio-noworkdir", 0, 0);
+        } else {
+            for (const auto& fm : fileMounts) {
+                std::string rel;
+                if (!sbxNormalizeRelPath(fm.sandboxPath, rel)) {
+                    sbxDebugLog("fio-relpath", 0, 0);
+                    continue;
+                }
+                if (fm.hostPath.empty()) {
+                    sbxDebugLog("fio-host", ENOENT, 0);
+                    continue;
+                }
+                std::error_code fec;
+                if (!std::filesystem::exists(fm.hostPath, fec)) {
+                    sbxDebugLog("fio-host", ENOENT, 0);
+                    continue;
+                }
+                std::string hostAbs = std::filesystem::weakly_canonical(fm.hostPath, fec).string();
+                if (fec) {
+                    fec.clear();
+                    hostAbs = std::filesystem::absolute(fm.hostPath, fec).string();
+                }
+                if (!sbxLinkMountUnder(workDirReal, rel, hostAbs)) {
+                    sbxDebugLog("fio-link", errno, 0);
+                    continue;
+                }
+                fioMounts.push_back({ hostAbs, "" });
+            }
+        }
+    }
+
+    // ── 隔离级别：Seatbelt 可用性预检 + 严格策略（fail-closed）──
+    const char* degradedEnv = getenv("CLIJUDGE_SANDBOX_ALLOW_DEGRADED");
+    const bool allowDegraded = degradedEnv && degradedEnv[0] == '1';
+    const bool strict = !trusted && !allowDegraded;
+    static const bool kSeatbeltOk = probeSeatbelt();
+    const bool useSeatbelt = !trusted && kSeatbeltOk;
+    const int level = useSeatbelt ? 2 : 0;   // 2=Seatbelt+rlimit 0=仅 rlimit
+
+    auto metaExtra = [&](bool ro) {
+        std::string e = ",\"sandbox\":{\"level\":" + std::to_string(level) +
+                        ",\"ro_root\":" + (ro ? "true" : "false") +
+                        ",\"mem_scope\":\"process\",\"proc_scope\":\"process\"}";
+        return e;
+    };
+
+    if (strict && !kSeatbeltOk) {
+        // 拿不到 Seatbelt 就不放行不可信程序（与 Linux 严格模式同语义）
+        sbxDebugLog("policy-seatbelt", 0, 0);
+        std::string ex = metaExtra(false);
+        writeMeta(metaFile, -1, 0, 0, "SANDBOX_ERROR", ex.c_str());
+        return result;
+    }
+
+    // 进程数: 上限 1 且不可信 → 不放行 process-fork（对齐 Linux seccomp 拒 fork；
+    // pthread_create 不受 process-fork 约束，线程仍可用）
+    const bool denyProcessCreate = useSeatbelt && maxProcesses == 1;
+    std::string profile;
+    if (useSeatbelt) {
+        profile = buildSeatbeltProfile(resolved, workDirReal, tmpDirReal,
+                                       !denyProcessCreate, fioMounts);
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        sbxDebugLog("fork", errno, level);
+        std::string ex = metaExtra(false);
+        writeMeta(metaFile, -1, 0, 0, "SYSTEM_ERROR", ex.c_str());
+        return result;
+    }
+
+    if (pid == 0) {
+        // 独立进程组: 超时/OOM/进程数超限时父进程 kill(-pid) 整组击杀
+        setpgid(0, 0);
+
+        struct rlimit rl;
+        if (timeLimitMs > 0) {
+            // CPU 时间兜底（软限），超出触发 SIGXCPU；墙钟轮询通常先命中
+            rl.rlim_cur = rl.rlim_max = (timeLimitMs + 999) / 1000 + 1;
+            setrlimit(RLIMIT_CPU, &rl);
+        }
+        if (dataBackstopBytes > 0) {
+            rl.rlim_cur = rl.rlim_max = dataBackstopBytes;
+            setrlimit(RLIMIT_DATA, &rl);
+        }
+        if (stackLimitBytes > 0) {
+            // 栈大小跟随内存限制（与其它平台行为一致）
+            rl.rlim_cur = rl.rlim_max = stackLimitBytes;
+            setrlimit(RLIMIT_STACK, &rl);
+        }
+        if (outputLimitBytes > 0) {
+            // 写文件大小上限，超出触发 SIGXFSZ → 上层判定 OUTPUT_LIMIT
+            rl.rlim_cur = rl.rlim_max = (rlim_t)outputLimitBytes;
+            setrlimit(RLIMIT_FSIZE, &rl);
+        }
+        rl.rlim_cur = rl.rlim_max = 0;
+        setrlimit(RLIMIT_CORE, &rl);
+
+        // 标准句柄（文件在子进程内打开 —— 线程安全，且发生在 Seatbelt 之前，
+        // 因此结果文件位于 workingDir 之外也能正常写）
+        if (io && !io->inherit) {
+            int inFd = io->fdStdin;
+            int outFd = io->fdStdout;
+            int errFd = io->fdStderr;
+            if (inFd < 0 && !io->stdinPath.empty()) {
+                inFd = open(io->stdinPath.c_str(), O_RDONLY);
+                if (inFd < 0) { sbxDebugLog("io-stdin", errno, level); _exit(126); }
+            }
+            if (outFd < 0 && !io->stdoutPath.empty()) {
+                outFd = open(io->stdoutPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (outFd < 0) { sbxDebugLog("io-stdout", errno, level); _exit(126); }
+            }
+            if (errFd < 0 && !io->stderrPath.empty()) {
+                errFd = open(io->stderrPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (errFd < 0) { sbxDebugLog("io-stderr", errno, level); _exit(126); }
+            }
+            if (inFd >= 0 && inFd != STDIN_FILENO) { dup2(inFd, STDIN_FILENO); if (inFd > STDERR_FILENO) close(inFd); }
+            if (outFd >= 0 && outFd != STDOUT_FILENO) { dup2(outFd, STDOUT_FILENO); if (outFd > STDERR_FILENO) close(outFd); }
+            if (errFd >= 0 && errFd != STDERR_FILENO) { dup2(errFd, STDERR_FILENO); if (errFd > STDERR_FILENO) close(errFd); }
+        }
+
+        if (!workingDir.empty() && chdir(workingDir.c_str()) != 0) {
+            sbxDebugLog("chdir", errno, level);
+            _exit(126);
+        }
+
+        // 关闭继承自父进程的全部多余 fd（多线程并行评测/双进程管道评测下，
+        // 不关会让对端永远读不到 EOF）。0/1/2 已是目标句柄。
+        {
+            long openMax = sysconf(_SC_OPEN_MAX);
+            if (openMax < 0 || openMax > 4096) openMax = 1024;
+            for (int fd = 3; fd < (int)openMax; fd++) close(fd);
+        }
+
+        // Seatbelt 必须在 execve 之前安装：profile 会约束随后加载的程序
+        if (useSeatbelt) {
+            char* err = nullptr;
+            if (sandbox_init(profile.c_str(), 0, &err) != 0) {
+                if (err) {
+                    sbxDebugNote("seatbelt", err);
+                    sandbox_free_error(err);
+                } else {
+                    sbxDebugLog("seatbelt", 0, level);
+                }
+                _exit(126); // 安装失败 → 拒绝执行（fail-closed）
+            }
+            if (err) sandbox_free_error(err);
+        }
+
+        execve(resolved.c_str(), argv.data(), envp.data());
+        _exit(127); // exec 失败
+    }
+
+    // 父进程兜底设置进程组（防子进程先于 setpgid 退出的竞态，无害）
+    setpgid(pid, pid);
+
+    auto start = std::chrono::steady_clock::now();
+    int status = 0;
+
+    bool exited = false, timedOut = false, oom = false, procLimited = false;
+    size_t peakKB = 0;
+    // Seatbelt 已拒绝 fork 时无需轮询计数；其余（可信用/上限>1/降级）靠轮询兜底
+    const bool pollProcCount = (maxProcesses > 0) && !denyProcessCreate;
+
+    while (true) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid || w < 0) { exited = true; break; }
+
+        auto now = std::chrono::steady_clock::now();
+        unsigned int elapsed =
+            (unsigned int)std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+
+        if (timeLimitMs > 0 && elapsed >= timeLimitMs) {
+            timedOut = true;
+            break;
+        }
+
+        size_t curKB = readPhysFootprintKB(pid);
+        if (curKB > peakKB) peakKB = curKB;
+        if (memLimitKB > 0 && curKB > memLimitKB) {
+            oom = true;
+            break;
+        }
+
+        if (pollProcCount && countPgidProcs(pid) > (size_t)maxProcesses) {
+            procLimited = true;
+            break;
+        }
+
+        usleep(10 * 1000); // 10ms
+    }
+
+    // 超时/OOM/进程数超限: 击杀整个进程组并收割
+    if (timedOut || oom || procLimited) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    } else if (exited) {
+        // 正常退出: 清理残余的组内进程（对齐 Windows KILL_ON_JOB_CLOSE）
+        kill(-pid, SIGKILL);
+    }
+
+    // SIGXCPU（CPU 软限触发）视为超时
+    if (!timedOut && !oom && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU)
+        timedOut = true;
+
+    // SIGXFSZ（RLIMIT_FSIZE 写文件超限触发）→ 输出超限
+    bool outLimited = false;
+    if (!timedOut && !oom && WIFSIGNALED(status) && WTERMSIG(status) == SIGXFSZ)
+        outLimited = true;
+
+    // 轮询间隙内超过内存限制但进程已自行退出 → 补判 MLE
+    if (!oom && memLimitKB > 0 && peakKB > memLimitKB)
+        oom = true;
+
+    // stdout 文件超限补判（轮询间隙内写完退出）
+    if (!oom && !timedOut && !outLimited && outputLimitBytes > 0 && io && !io->stdoutPath.empty()) {
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(io->stdoutPath, ec);
+        if (!ec && (size_t)sz > outputLimitBytes) outLimited = true;
+    }
+
+    int exitCode = 0;
+    if (exited) {
+        if (WIFEXITED(status)) exitCode = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) exitCode = 128 + WTERMSIG(status);
+    }
+
+    unsigned int timeUsed = (unsigned int)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+
+    // 沙箱安装失败：保留退出码 126/127（各平台统一约定）
+    const bool sandboxError =
+        exited && WIFEXITED(status) && (exitCode == 126 || exitCode == 127);
+
+    const char* signal = "null";
+    if (sandboxError) signal = "SANDBOX_ERROR";
+    else if (oom) signal = "MEMORY_LIMIT";
+    else if (timedOut) signal = "SIGKILL";
+    else if (procLimited) signal = "PROC_LIMIT";
+    else if (outLimited) signal = "OUTPUT_LIMIT";
+
+    writeMeta(metaFile, exitCode, timeUsed, peakKB, signal, metaExtra(useSeatbelt).c_str());
+
+    result.exitCode = exitCode;
+    result.timeUsedMs = timeUsed;
+    result.memoryUsedKB = peakKB;
+    result.signal = signal;
+    result.success = !sandboxError;
+    return result;
+}
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
+#endif // __linux__ / __APPLE__
+
 } // namespace clijudge
 
 #endif // _WIN32
 
 // ══════════════════════════════════════════════════════════════
-// 双进程互连运行（交互题 / 自交互题 / 通信题）—— 双平台共用
+// 双进程互连运行（交互题 / 自交互题 / 通信题）—— 三平台共用
 //
 // 语义: A.stdout → B.stdin, B.stdout → A.stdin；两侧各自独立沙箱
 // （时限/内存/进程数/可信级别可分别指定）。

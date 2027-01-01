@@ -8,6 +8,8 @@ const required = [
   ['prebuilds', 'linux', 'clijudge-linux.bin'],
   ['prebuilds', 'windows-arm64', 'clijudge-windows-arm64.exe'],
   ['prebuilds', 'linux-arm64', 'clijudge-linux-arm64.bin'],
+  ['prebuilds', 'macos', 'clijudge-macos.bin'],
+  ['prebuilds', 'macos-arm64', 'clijudge-macos-arm64.bin'],
   ['prebuilds', 'android-arm64', 'clijudge-android-arm64.bin'],
 ];
 
@@ -17,4 +19,4 @@ if (missing.length > 0) {
   for (const p of missing) console.error('  ' + p.join('/'));
   process.exit(1);
 }
-console.log('prepublish check ok: all five platform binaries present');
+console.log('prepublish check ok: all seven platform binaries present');

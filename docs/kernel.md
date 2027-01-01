@@ -24,7 +24,7 @@
 
 ### 预编译、零依赖、装完就能用
 
-npm 包内置 5 个平台的二进制，`npm install` 不需要编译器、不需要 CMake、不需要管理员权限：
+npm 包内置 7 个平台的二进制，`npm install` 不需要编译器、不需要 CMake、不需要管理员权限：
 
 | 平台 | 文件 |
 | --- | --- |
@@ -32,7 +32,11 @@ npm 包内置 5 个平台的二进制，`npm install` 不需要编译器、不�
 | Windows arm64 | `prebuilds/windows-arm64/dxx-judge-kernel-windows-arm64.exe` |
 | Linux x64 | `prebuilds/linux/dxx-judge-kernel-linux.bin` |
 | Linux arm64 | `prebuilds/linux-arm64/dxx-judge-kernel-linux-arm64.bin` |
+| macOS x64 | `prebuilds/macos/dxx-judge-kernel-macos.bin` |
+| macOS arm64 | `prebuilds/macos-arm64/dxx-judge-kernel-macos-arm64.bin` |
 | Android arm64 | `prebuilds/android-arm64/dxx-judge-kernel-android-arm64.bin` |
+
+> macOS 二进制链接系统 libSystem，无需额外依赖；从 macOS 11 起可直接运行。
 
 二进制是静态链接的，拷到别的机器上也能直接跑；对任何语言都只暴露"stdin 进 JSON、stdout 出 JSON"
 这一种协议，Python、Go、PHP、Java 都能调用。
@@ -43,11 +47,13 @@ npm 包内置 5 个平台的二进制，`npm install` 不需要编译器、不�
 | --- | --- |
 | Windows | Job Object（KILL_ON_JOB_CLOSE、禁 BREAKAWAY、进程数与内存上限）+ 受限令牌（LUA + WRITE_RESTRICTED，剥离调试/模拟等高危特权）+ 工作目录降为 Low 完整性级别 |
 | Linux / Android | 命名空间阶梯（user/mnt/pid/net/ipc/uts）→ 只读根 + 可写工作目录 → seccomp 拦截危险系统调用 → cgroup v2 内存/进程限额 → `RLIMIT_*` 兜底 |
+| macOS | Seatbelt（`sandbox_init` + SBPL）：`(deny default)` 起点，只放行系统只读路径、工作/临时目录与程序自身；默认封网、拒绝越界写入、`maxProcesses: 1` 时拒绝 `process-fork`。资源侧用 `RLIMIT_CPU/DATA/STACK/FSIZE/CORE` 兜底 + `proc_pid_rusage` / `proc_listpids` 轮询判内存与进程数 |
 
 不可信程序（`trusted: false`）在 Linux 上是 **fail-closed**：拿不到达标的隔离（没有可用命名空间、
 只读根没建起来）就直接回 `SANDBOX_ERROR` 拒绝运行，而不是悄悄降级成"裸跑"。受限环境
 （容器、部分 VPS）可以用 `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1` 显式允许降级，此时 meta 里会标注
-实际隔离等级，调用方自己决定是否接受。
+实际隔离等级，调用方自己决定是否接受。macOS 同理：Seatbelt 装不上（例如内核进程本身已被上游
+沙箱包裹）时同样 fail-closed。
 
 ### 限额粒度细
 

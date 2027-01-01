@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.10)
 project(CliJudge CXX)
 
+# macOS: 明确最低系统版本。CI runner（macos-13/14）默认把部署目标设成自身系统
+# 版本，产物在更老的 macOS 上无法运行；Seatbelt(sandbox_init) 自 10.5 起就有。
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -25,6 +31,9 @@ if(WIN32)
   target_link_libraries(clijudge psapi userenv ole32 winhttp)
   # 对齐 CI 的 -static（MinGW）
   set_target_properties(clijudge PROPERTIES LINK_FLAGS "-static")
+elseif(APPLE)
+  # macOS 无需额外链接库：sandbox_init 属 libSystem，libproc 属 libSystem
+  # （macOS 不支持 -static，静态链接在这里不是可选项）
 endif()
 
 install(TARGETS clijudge RUNTIME DESTINATION bin)

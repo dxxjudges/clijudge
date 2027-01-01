@@ -32,7 +32,8 @@
   "os": [
     "win32",
     "linux",
-    "android"
+    "android",
+    "darwin"
   ],
   "engines": {
     "node": ">=14"

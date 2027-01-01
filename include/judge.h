@@ -487,12 +487,38 @@ inline bool isExecutable(const std::string& path) {
 }
 
 #ifndef _WIN32
-// 检查是否为 ELF 可执行文件 (Linux 上按文件头判断)
+// 检查是否为 ELF / Mach-O 可执行文件 (Linux / macOS 上按文件头判断)
+// macOS 构建在 macOS 上判题时，提交物是 Mach-O（含 fat/universal 头）。
 inline bool isElfExecutable(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
-    char m[4] = { 0, 0, 0, 0 };
-    f.read(m, 4);
-    return f.gcount() == 4 && m[0] == '\x7f' && m[1] == 'E' && m[2] == 'L' && m[3] == 'F';
+    unsigned char m[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    f.read(reinterpret_cast<char*>(m), 8);
+    std::streamsize got = f.gcount();
+    if (got < 4) return false;
+    if (m[0] == '\x7f' && m[1] == 'E' && m[2] == 'L' && m[3] == 'F') return true;
+    unsigned int be = ((unsigned int)m[0] << 24) | ((unsigned int)m[1] << 16) |
+                      ((unsigned int)m[2] << 8) | (unsigned int)m[3];
+    switch (be) {
+    case 0xFEEDFACFu: // MH_MAGIC_64
+    case 0xFEEDFACEu: // MH_MAGIC
+    case 0xCFFAEDFEu: // MH_CIGAM_64（字节序反转）
+    case 0xCEFAEDFEu: // MH_CIGAM
+        return true;
+    case 0xCAFEBABEu: // FAT_MAGIC: 后 4 字节是架构数（Java class 同魔数但那里是版本号）
+    case 0xBEBAFECAu: // FAT_CIGAM
+        if (got < 8) return false;
+        {
+            bool little = (be == 0xBEBAFECAu);
+            unsigned int n = little
+                ? ((unsigned int)m[7] << 24) | ((unsigned int)m[6] << 16) |
+                  ((unsigned int)m[5] << 8) | (unsigned int)m[4]
+                : ((unsigned int)m[4] << 24) | ((unsigned int)m[5] << 16) |
+                  ((unsigned int)m[6] << 8) | (unsigned int)m[7];
+            return n >= 1 && n <= 32;
+        }
+    default:
+        return false;
+    }
 }
 #endif
 

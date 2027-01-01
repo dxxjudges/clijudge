@@ -5,7 +5,8 @@ It runs an executable with time / memory / process limits and captures stdout & 
 
 - **Windows**: Job Object + restricted token (LUA + write-restricted) + Low integrity level
 - **Linux / Android**: namespaces (`user/mount/pid/net/ipc/uts`) + seccomp + `RLIMIT_*`
-- Prebuilt binaries for Windows x64 / arm64, Linux x64 / arm64, Android arm64 — no compiler needed at install time.
+- **macOS**: Seatbelt (`sandbox_init` + SBPL capability profile) + `RLIMIT_*` + polling
+- Prebuilt binaries for Windows x64 / arm64, Linux x64 / arm64, macOS x64 / arm64, Android arm64 — no compiler needed at install time.
 
 ## Install
 
@@ -113,6 +114,14 @@ kernel.run({ exe: 'program.exe', checker: { exe: 'checker.exe', args: ['answer/1
   root) cannot be established, the kernel reports `SANDBOX_ERROR` instead of running
   the program. Restricted hosts (e.g. containers with unprivileged user namespaces
   disabled) can opt into graceful degradation with `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1`.
+- On macOS an untrusted run gets a Seatbelt profile: `(deny default)` plus system
+  read-only paths, the working/temporary directories, and the executable itself —
+  networking (`deny network*`) and writes outside those paths are rejected, and
+  `maxProcesses: 1` also denies `process-fork` (threads still work). Memory is sampled
+  from `proc_pid_rusage` (`phys_footprint`), so the reported peak is per-process.
+  If Seatbelt cannot be installed (e.g. the kernel binary is already sandboxed by a
+  parent), the run fails closed with `SANDBOX_ERROR` unless
+  `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1` is set.
 - On Windows the effective working directory (`cwd`, or the generated temp directory)
   has its integrity label lowered; **do not point `cwd` at system or personal folders**.
 - The child gets a minimal environment whitelist; secrets in `process.env` are not inherited.

@@ -1,15 +1,15 @@
 # CliJudge
 
-轻量级命令行在线评测系统（Windows / Linux 双平台，支持 x64 与 ARM64，另支持 Android Termux）
+轻量级命令行在线评测系统（Windows / Linux / macOS 三平台，支持 x64 与 ARM64，另支持 Android Termux）
 
-预编译二进制见 [Releases](https://github.com/dxxjudges/clijudge/releases)（`clijudge.exe` / `clijudge-linux.bin`，ARM64 版为 `clijudge-windows-arm64.exe` / `clijudge-linux-arm64.bin`，Termux 版为 `clijudge-android-arm64.bin`），或 `npm install -g clijudge`（Windows / Linux / Termux，安装后直接使用 `clijudge` 命令，自动按架构与平台选择二进制）。沙箱内核也可单独作为 Node 模块使用：`npm install dxx-judge-kernel`（详见 [npm/README.md](npm/README.md)）。
+预编译二进制见 [Releases](https://github.com/dxxjudges/clijudge/releases)（`clijudge.exe` / `clijudge-linux.bin` / `clijudge-macos.bin`，ARM64 版为 `clijudge-windows-arm64.exe` / `clijudge-linux-arm64.bin` / `clijudge-macos-arm64.bin`，Termux 版为 `clijudge-android-arm64.bin`），或 `npm install -g clijudge`（Windows / Linux / macOS / Termux，安装后直接使用 `clijudge` 命令，自动按架构与平台选择二进制）。沙箱内核也可单独作为 Node 模块使用：`npm install dxx-judge-kernel`（详见 [npm/README.md](npm/README.md)）。
 
 ## 功能特性
 
 - **题目管理**: 创建、编辑、删除、导入导出题目；子任务计分、浮点容差、Special Judge 与交互题（interactor / grader）
 - **测试点生成器**: 题目可附带生成器（源码内嵌或外部可执行文件），每次评测前按测试点编号运行，写入 `data.in`/`data.out` 作为该测试点的评测数据
 - **比赛管理**: 创建比赛、管理比赛题目；LemonLime CDF 导入导出、排行榜与 HTML 比赛报告
-- **提交评测**: 双平台沙箱安全执行代码（Windows：Job Object + 受限令牌 + Low IL；Linux：namespaces + seccomp + RLIMIT，加固环境自动降级）
+- **提交评测**: 三平台沙箱安全执行代码（Windows：Job Object + 受限令牌 + Low IL；Linux：namespaces + seccomp + RLIMIT；macOS：Seatbelt/SBPL + RLIMIT + 轮询；受限环境自动降级）
 - **多语言评测**: 内置 C / C++ / Python / Java / JavaScript，`custom_languages` 可注册任意扩展名
 - **显示语言**: `.cjl` 语言包，`displaylang` 联网切换
 - **数据存储**: JSON格式存储，方便导入导出
@@ -99,6 +99,12 @@ Linux:
 g++ -std=c++17 -O2 -Wall -I include -o clijudge src/main.cpp
 ```
 
+macOS（Xcode Command Line Tools 自带 clang）：
+
+```bash
+clang++ -std=c++17 -O2 -Wall -I include -o clijudge src/main.cpp
+```
+
 Termux（Android，Bionic）:
 
 ```bash
@@ -106,7 +112,7 @@ pkg install clang
 clang++ -std=c++17 -O2 -Wall -I include -o clijudge src/main.cpp
 ```
 
-Linux / Android 下语言包联网下载由内置 HTTP(S) 客户端完成，无需 `curl` 等外部命令（`displaylang` 命令）。
+Linux / macOS / Android 下语言包联网下载由内置 HTTP(S) 客户端完成，无需 `curl` 等外部命令（`displaylang` 命令）。
 
 ## 使用方法
 
@@ -136,11 +142,12 @@ clijudge.exe contest create "比赛标题" "2026-01-01 10:00:00" "2026-01-01 12:
 
 ## 系统要求
 
-- Windows Vista 或更高版本 / Linux（glibc）/ Android 7+（Termux，arm64）
+- Windows Vista 或更高版本 / Linux（glibc）/ macOS 11+ / Android 7+（Termux，arm64）
 - 支持C++17的编译器
-- 判题运行环境需 `g++`/`gcc`（编译选手代码；Termux 安装 `clang` 包后自带 g++ 软链接）
+- 判题运行环境需 `g++`/`gcc`（编译选手代码；Termux 安装 `clang` 包后自带 g++ 软链接；macOS 的 `g++` 是 clang++ 的别名）
 - Android 上用户命名空间可能被系统限制，沙箱自动降级为 seccomp + RLIMIT
 - Android 上沙箱会剥离 `LD_PRELOAD`（termux-exec 不生效），自定义语言脚本的 shebang 需使用 `$PREFIX` 下的绝对路径（如 `#!/data/data/com.termux/files/usr/bin/bash`）
+- macOS 上沙箱由 Seatbelt（SBPL 能力限制）+ setrlimit/轮询（资源限制）组成：默认封网、限制越界写入与创建进程；内存口径为单进程 `phys_footprint`（与 Windows/Linux 的整树口径略有差异）。宿主已被上游沙箱包裹等导致 Seatbelt 不可用时默认拒跑（fail-closed），受限环境可设 `CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1` 降级为仅资源限制。需要大量额外权限的运行时（如 JVM）建议在题目中改用 `trusted` 或自定义语言
 
 ## 许可证
 

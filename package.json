@@ -1,7 +1,7 @@
 {
   "name": "clijudge",
   "version": "1.4.1",
-  "description": "CliJudge - lightweight command-line local judge: single binary, Windows/Linux sandboxed judging, LemonLime CDF, JSON storage",
+  "description": "CliJudge - lightweight command-line local judge: single binary, Windows/Linux/macOS sandboxed judging, LemonLime CDF, JSON storage",
   "keywords": [
     "judge",
     "oj",
@@ -31,6 +31,8 @@
     "prebuilds/linux/clijudge-linux.bin",
     "prebuilds/windows-arm64/clijudge-windows-arm64.exe",
     "prebuilds/linux-arm64/clijudge-linux-arm64.bin",
+    "prebuilds/macos/clijudge-macos.bin",
+    "prebuilds/macos-arm64/clijudge-macos-arm64.bin",
     "prebuilds/android-arm64/clijudge-android-arm64.bin",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"
@@ -38,7 +40,8 @@
   "os": [
     "win32",
     "linux",
-    "android"
+    "android",
+    "darwin"
   ],
   "engines": {
     "node": ">=14"

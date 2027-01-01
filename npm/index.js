@@ -37,6 +37,15 @@ function binaryPath() {
     }
     throw new Error('dxx-judge-kernel: unsupported platform linux/' + process.arch + ' (supported: x64, arm64)');
   }
+  if (process.platform === 'darwin') {
+    if (process.arch === 'arm64') {
+      return path.join(root, 'prebuilds', 'macos-arm64', 'dxx-judge-kernel-macos-arm64.bin');
+    }
+    if (process.arch === 'x64') {
+      return path.join(root, 'prebuilds', 'macos', 'dxx-judge-kernel-macos.bin');
+    }
+    throw new Error('dxx-judge-kernel: unsupported platform darwin/' + process.arch + ' (supported: x64, arm64)');
+  }
   throw new Error('dxx-judge-kernel: unsupported platform "' + process.platform + '"');
 }
 
