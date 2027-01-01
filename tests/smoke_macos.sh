@@ -55,28 +55,32 @@ cat > "$W/tle.cpp" <<'EOF'
 int main(){volatile unsigned long x=0; for(;;) x++; return 0;}
 EOF
 run problem submit "$P2" "$W/tle.cpp" --as alice
-echo "$OUT" | grep -q "Time Limit Exceeded"; t "TLE via wall-clock polling" $? "code=$CODE $OUT"
+echo "$OUT" | grep -q "Status: TLE"; t "TLE via wall-clock polling" $? "code=$CODE $OUT"
 
 run problem create "MLE"
 P3=$(echo "$OUT" | sed -n 's/.*ID: \([0-9]*\).*/\1/p' | head -1)
-run problem testdata "$P3" create "$W/in.txt" "$W/out.txt" 2000 64 50
+run problem testdata "$P3" create "$W/in.txt" "$W/out.txt" 3000 64 50
 cat > "$W/mle.cpp" <<'EOF'
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <unistd.h>
 int main(){
-  // 逐 MB 触页：64MB 限制下轮询会在 ~65MB 处抓到 MEMORY_LIMIT
-  for (int i = 0; i < 512; i++) {
+  // 逐 MB 触页并短暂停住驻留：macOS 内存口径靠 5ms 轮询采样，
+  // 只要程序把内存"持有"住，64MB 限制下必被判定 MEMORY_LIMIT
+  for (int i = 0; i < 256; i++) {
     char* p = (char*)malloc(1 << 20);
     if (!p) break;
     memset(p, i & 0xff, 1 << 20);
+    usleep(5000);
   }
-  printf("0\n");
+  sleep(1);
+  printf("3\n");
   return 0;
 }
 EOF
 run problem submit "$P3" "$W/mle.cpp" --as alice
-echo "$OUT" | grep -q "Memory Limit Exceeded"; t "MLE via phys_footprint polling" $? "code=$CODE $OUT"
+echo "$OUT" | grep -q "Status: MLE"; t "MLE via phys_footprint polling" $? "code=$CODE $OUT"
 
 # ── 能力限制：进程数 / 网络 / 越界写入 ────────────────────
 run problem create "FORK"

@@ -39,12 +39,13 @@
 //      读全放行（对齐 Linux 只读根）、写仅限 workingDir/TMPDIR、
 //      (deny network*) 封网、maxProcesses==1 时不放行 process-fork、
 //      process-exec 仅允许程序自身 —— 对应 Linux 的只读根 + seccomp + 空网卡
-//   2. 资源限制: setrlimit(CPU/DATA/STACK/FSIZE/CORE) 兜底 + 父进程 10ms 轮询
+//   2. 资源限制: setrlimit(CPU/STACK/FSIZE/CORE) 兜底 + 父进程 5ms 轮询
 //      proc_pid_rusage(ri_phys_footprint) 判 MLE、proc_listpids(PROC_PGRP_ONLY)
 //      判进程数，超限整组 SIGKILL
 //   3. 内存口径为单进程 phys_footprint（meta.mem_scope=process），无 cgroup 等价物；
-//      不设置 RLIMIT_AS —— dyld 共享缓存占用巨大虚拟地址空间，设了会让正常程序
-//      无法加载（改为 RLIMIT_DATA + 轮询）
+//      不设 RLIMIT_AS/RLIMIT_DATA —— dyld 共享缓存的虚拟地址空间与 RLIMIT_DATA
+//      的基线占用都远超常见内存限制，设了会让正常程序连库都加载不了 / 首次 malloc
+//      即失败（实测），因此内存判定完全交给轮询
 //   4. untrusted fail-closed: Seatbelt 安装失败 → 子进程 _exit(126) → SANDBOX_ERROR；
 //      预检失败（宿主已被沙箱包裹等）直接拒跑，受限环境可用
 //      CLIJUDGE_SANDBOX_ALLOW_DEGRADED=1 降级为仅 rlimit + 轮询（level 0）
@@ -2522,10 +2523,10 @@ inline SandboxResult sandbox_run(
     (void)fileIoMode;
 
     const size_t memLimitKB = memLimitMB * 1024;
-    // RLIMIT_DATA/STACK 留出富余，作为轮询间隙内疯狂分配的主机保护兜底；
-    // 精确的 MLE 判定仍以 phys_footprint 轮询为准（见上文不设 RLIMIT_AS 的说明）。
-    const rlim_t dataBackstopBytes =
-        memLimitMB > 0 ? (rlim_t)memLimitMB * 1024 * 1024 * 2 : (rlim_t)0;
+    // 只设栈/CPU/文件大小等兜底，不设 RLIMIT_DATA：
+    // macOS 上 RLIMIT_DATA 的基线占用几乎吃掉整个额度（实测 64MB 限额下程序
+    // 首次 malloc 即失败），既不符合"超限判 MLE"的语义，也会误伤正常程序。
+    // 内存判定完全交给 phys_footprint 轮询（见下方 5ms 采样）。
     const rlim_t stackLimitBytes =
         memLimitMB > 0 ? (rlim_t)memLimitMB * 1024 * 1024 : (rlim_t)0;
 
@@ -2657,10 +2658,6 @@ inline SandboxResult sandbox_run(
             rl.rlim_cur = rl.rlim_max = (timeLimitMs + 999) / 1000 + 1;
             setrlimit(RLIMIT_CPU, &rl);
         }
-        if (dataBackstopBytes > 0) {
-            rl.rlim_cur = rl.rlim_max = dataBackstopBytes;
-            setrlimit(RLIMIT_DATA, &rl);
-        }
         if (stackLimitBytes > 0) {
             // 栈大小跟随内存限制（与其它平台行为一致）
             rl.rlim_cur = rl.rlim_max = stackLimitBytes;
@@ -2766,7 +2763,8 @@ inline SandboxResult sandbox_run(
             break;
         }
 
-        usleep(10 * 1000); // 10ms
+        // 5ms: macOS 没有 cgroup/VmHWM 那样的精确峰值口径，采样越密漏判越少
+        usleep(5 * 1000);
     }
 
     // 超时/OOM/进程数超限: 击杀整个进程组并收割
