@@ -14,8 +14,8 @@
 > **仓库迁移提示**：本项目的代码镜像已从 **Gitee 迁移至 GitCode**，新的镜像地址为
 > `gitcode.com/dxxjudges/clijudge`，原 Gitee 镜像地址（`gitee.com/dxx114514/clijudge`）不再更新。
 > GitHub 侧 CI 成功后会自动把 `main` 分支与 `v*` 标签同步到 GitCode，GitCode 侧只跑 Release 流水线。
-> 同步用 SSH 认证：`scripts/set_gitcode_secrets.ps1` 可把私钥与 `known_hosts` 上传为
-> Secrets（`GITCODE_SSH_KEY` / `GITCODE_KNOWN_HOSTS`）。
+> 同步用 SSH 认证：GitHub Secrets 需配置 `GITCODE_SSH_KEY`（部署私钥）与
+> `GITCODE_KNOWN_HOSTS`（gitcode.com 的 known_hosts 行）。
 > 显示语言包同样支持从 GitCode 镜像拉取：`clijudge displaylang source gitcode`。
 
 ## 功能特性

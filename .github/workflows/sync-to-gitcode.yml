@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GITCODE_SSH_KEY}" ]; then
-            echo "::error::缺少 Secret GITCODE_SSH_KEY（用 scripts/set_gitcode_secrets.ps1 上传）"
+            echo "::error::缺少 Secret GITCODE_SSH_KEY（用 gh secret set 上传部署私钥）"
             exit 1
           fi
           mkdir -p ~/.ssh
