@@ -167,7 +167,7 @@ data/
 
 ### 显示语言
 
-语言包为 `data/langs/<名称>.cjl`（JSON），当前语言记录在 `config.json` 的 `current_lang`。首次运行自动配置内置英文包（离线可用）；若当前语言文件缺失，除 `help` / `displaylang` 外所有命令报错并提示 `clijudge displaylang switch [langname]`。联网下载在 Linux / macOS / Android 下由内置 HTTP(S) 客户端完成，无需外部命令。
+语言包为 `data/langs/<名称>.cjl`（JSON），当前语言记录在 `config.json` 的 `current_lang`。首次运行自动配置内置英文包（离线可用）；若当前语言文件缺失，除 `help` / `displaylang` 外所有命令报错并提示 `clijudge displaylang switch [langname]`。联网下载在 Linux / macOS / Android 下由内置 HTTP(S) 客户端完成，无需外部命令。语言包源可用 `displaylang source` 在 GitHub / GitCode 之间切换（见 §6）。
 
 ---
 
@@ -506,3 +506,19 @@ Local languages:
 Downloading language: zh...
 Updated language: zh
 ```
+
+### clijudge displaylang source [来源] [基址] — 查询 / 切换语言包源
+
+不带参数时打印当前源；带参数时切换并写入 `config.json` 的 `lang_source`。
+
+| 来源 | 语言包位置（`langs` 分支的 `langs/` 目录） |
+|------|------|
+| `github`（默认） | `https://raw.githubusercontent.com/dxxjudges/clijudge/languages/langs/` |
+| `gitcode` | `https://raw.gitcode.com/dxxjudges/clijudge/raw/languages/langs/` |
+| `custom` | 自定义 raw 基址（自动补 `/`；设置时在线校验 `en.cjl` 是否为合法语言包） |
+
+> **仓库迁移提示**：语言包镜像源原先放在 Gitee（`gitee.com/dxx114514/clijudge`），现已迁移至
+> GitCode（`gitcode.com/dxxjudges/clijudge`），固定使用 GitCode 镜像请执行
+> `clijudge displaylang source gitcode`；`gitee` 已不再是合法取值。
+
+**输出：** `Language pack source: github` / `Language pack source set to: gitcode`

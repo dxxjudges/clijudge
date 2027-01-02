@@ -4,6 +4,20 @@
 
 预编译二进制见 [Releases](https://github.com/dxxjudges/clijudge/releases)（`clijudge.exe` / `clijudge-linux.bin` / `clijudge-macos.bin`，ARM64 版为 `clijudge-windows-arm64.exe` / `clijudge-linux-arm64.bin` / `clijudge-macos-arm64.bin`，Termux 版为 `clijudge-android-arm64.bin`），或 `npm install -g clijudge`（Windows / Linux / macOS / Termux，安装后直接使用 `clijudge` 命令，自动按架构与平台选择二进制）。沙箱内核也可单独作为 Node 模块使用：`npm install dxx-judge-kernel`（详见 [npm/README.md](npm/README.md)）。
 
+## 代码仓库与镜像
+
+| 用途 | 地址 |
+|------|------|
+| 主仓库（开发 / Issue / Releases） | <https://github.com/dxxjudges/clijudge> |
+| 国内代码镜像（GitCode） | <https://gitcode.com/dxxjudges/clijudge> |
+
+> **仓库迁移提示**：本项目的代码镜像已从 **Gitee 迁移至 GitCode**，新的镜像地址为
+> `gitcode.com/dxxjudges/clijudge`，原 Gitee 镜像地址（`gitee.com/dxx114514/clijudge`）不再更新。
+> GitHub 侧 CI 成功后会自动把 `main` 分支与 `v*` 标签同步到 GitCode，GitCode 侧只跑 Release 流水线。
+> 同步用 SSH 认证：`scripts/set_gitcode_secrets.ps1` 可把私钥与 `known_hosts` 上传为
+> Secrets（`GITCODE_SSH_KEY` / `GITCODE_KNOWN_HOSTS`）。
+> 显示语言包同样支持从 GitCode 镜像拉取：`clijudge displaylang source gitcode`。
+
 ## 功能特性
 
 - **题目管理**: 创建、编辑、删除、导入导出题目；子任务计分、浮点容差、Special Judge 与交互题（interactor / grader）

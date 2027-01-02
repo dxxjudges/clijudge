@@ -287,6 +287,9 @@
       <a class="btn btn-ghost" href="https://github.com/dxxjudges/clijudge" target="_blank" rel="noopener">GitHub 仓库
         <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
       </a>
+      <a class="btn btn-ghost" href="https://gitcode.com/dxxjudges/clijudge" target="_blank" rel="noopener">GitCode 镜像
+        <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
+      </a>
       <a class="btn btn-ghost" href="support.html">支持中心</a>
     </div>
     <div class="hero-stats">
@@ -471,6 +474,8 @@
       </div>
       <div class="mirror-links">镜像线路（按实测延迟排序）：<span id="mirrorLinks"><a href="https://ghproxy.net/https://github.com/dxxjudges/clijudge/releases/latest/download/clijudge.exe" target="_blank" rel="noopener">ghproxy.net（默认）</a></span></div>
       <div class="note" id="deviceNote">正在测速选择镜像线路…</div>
+      <div class="mirror-links">GitCode 镜像：<a href="https://gitcode.com/dxxjudges/clijudge" target="_blank" rel="noopener">代码仓库</a>　·　<a href="https://gitcode.com/dxxjudges/clijudge/releases" target="_blank" rel="noopener">Release 下载</a></div>
+      <div class="note">仓库迁移提示：代码镜像已从 Gitee 迁移至 GitCode（<code>gitcode.com/dxxjudges/clijudge</code>），原 Gitee 镜像地址不再更新。</div>
     </div>
 
     <div class="setup reveal">
@@ -484,6 +489,7 @@ npm install -g clijudge
 
 # 1. 或从源码构建
 git clone https://github.com/dxxjudges/clijudge.git
+#    国内镜像：git clone https://gitcode.com/dxxjudges/clijudge.git
 cd clijudge
 mkdir build && cd build && cmake .. && cmake --build .
 
@@ -629,6 +635,7 @@ mkdir build && cd build && cmake .. && cmake --build .
     <p style="margin-top: 12px;">Windows / Linux / macOS 三平台命令行评测系统 · 开源 · MIT License</p>
     <p style="margin-top: 8px; display: flex; gap: 24px; justify-content: center; flex-wrap: wrap;">
       <a href="https://github.com/dxxjudges/clijudge" target="_blank" rel="noopener" style="color: var(--accent-2);">GitHub</a>
+      <a href="https://gitcode.com/dxxjudges/clijudge" target="_blank" rel="noopener" style="color: var(--accent-2);">GitCode 镜像</a>
       <a href="https://github.com/dxxjudges/clijudge/releases/latest" target="_blank" rel="noopener" style="color: var(--accent-2);">下载</a>
       <a href="kernel.html" style="color: var(--accent-2);">评测内核</a>
       <a href="support.html" style="color: var(--accent-2);">支持中心</a>
