@@ -46,7 +46,7 @@ inline std::string trf(const std::string& key, const std::string& fallback,
 const std::string REPO_OWNER = "dxxjudges";
 const std::string REPO_NAME = "clijudge";
 const std::string LANGS_BRANCH = "languages";
-const std::string GITEE_OWNER = "dxx114514"; // 语言包镜像仓库所有者（Gitee）
+const std::string GITCODE_OWNER = "dxxjudges"; // 语言包镜像仓库所有者（GitCode）
 
 // 获取 exe 所在目录
 inline std::string getExeDir() {
@@ -346,10 +346,10 @@ inline std::string getCurrentLang() {
     return config.value("current_lang", "");
 }
 
-// 语言包源（github/gitee/custom），displaylang source 命令可切换
+// 语言包源（github/gitcode/custom），displaylang source 命令可切换
 inline std::string langSource() {
     std::string s = loadConfig().value("lang_source", "github");
-    if (s == "gitee" || s == "custom") return s;
+    if (s == "gitcode" || s == "custom") return s;
     return "github";
 }
 
@@ -364,8 +364,8 @@ inline std::string langSourceCustomRaw() {
 // 当前源的语言文件 raw 下载基址（末尾含 /）
 inline std::string langSourceRawBase() {
     std::string s = langSource();
-    if (s == "gitee")
-        return "https://gitee.com/" + GITEE_OWNER + "/" + REPO_NAME +
+    if (s == "gitcode")
+        return "https://raw.gitcode.com/" + GITCODE_OWNER + "/" + REPO_NAME +
                "/raw/" + LANGS_BRANCH + "/langs/";
     if (s == "custom") {
         std::string u = langSourceCustomRaw();
@@ -375,7 +375,7 @@ inline std::string langSourceRawBase() {
            "/" + LANGS_BRANCH + "/langs/";
 }
 
-// 由 raw 基址推导在线列表 API（仅识别 github/gitee 布局，推不出返回空）
+// 由 raw 基址推导在线列表 API（仅识别 github/gitcode 布局，推不出返回空）
 inline std::string deriveApiUrl(const std::string& rawBase) {
     // https://raw.githubusercontent.com/{owner}/{repo}/{branch}/langs/
     const std::string gh = "https://raw.githubusercontent.com/";
@@ -389,10 +389,10 @@ inline std::string deriveApiUrl(const std::string& rawBase) {
         return "https://api.github.com/repos/" + rest.substr(0, b) +
                "/contents/langs?ref=" + rest.substr(b + 1, c - b - 1);
     }
-    // https://gitee.com/{owner}/{repo}/raw/{branch}/langs/
-    const std::string ge = "https://gitee.com/";
-    if (rawBase.rfind(ge, 0) == 0) {
-        std::string rest = rawBase.substr(ge.size());
+    // https://raw.gitcode.com/{owner}/{repo}/raw/{branch}/langs/
+    const std::string gc = "https://raw.gitcode.com/";
+    if (rawBase.rfind(gc, 0) == 0) {
+        std::string rest = rawBase.substr(gc.size());
         size_t a = rest.find('/');
         size_t b = a == std::string::npos ? std::string::npos : rest.find('/', a + 1);
         size_t c = b == std::string::npos ? std::string::npos : rest.find('/', b + 1);
@@ -401,7 +401,7 @@ inline std::string deriveApiUrl(const std::string& rawBase) {
             c == std::string::npos || d == std::string::npos)
             return "";
         if (rest.substr(b + 1, c - b - 1) != "raw") return "";
-        return "https://gitee.com/api/v5/repos/" + rest.substr(0, b) +
+        return "https://gitcode.com/api/v5/repos/" + rest.substr(0, b) +
                "/contents/langs?ref=" + rest.substr(c + 1, d - c - 1);
     }
     return "";
@@ -410,8 +410,8 @@ inline std::string deriveApiUrl(const std::string& rawBase) {
 // 当前源的在线语言列表 API（两端均返回 [{"type":"file","name":"xx.cjl"}] 数组；custom 推不出返回空）
 inline std::string langSourceApiUrl() {
     std::string s = langSource();
-    if (s == "gitee")
-        return "https://gitee.com/api/v5/repos/" + GITEE_OWNER + "/" + REPO_NAME +
+    if (s == "gitcode")
+        return "https://gitcode.com/api/v5/repos/" + GITCODE_OWNER + "/" + REPO_NAME +
                "/contents/langs?ref=" + LANGS_BRANCH;
     if (s == "custom") {
         std::string u = langSourceCustomRaw();
@@ -554,7 +554,7 @@ inline std::string httpGet(const std::string& url) {
 
 // 获取在线语言列表
 inline json getOnlineLangs() {
-    // 按当前语言包源（github/gitee/custom）查询 langs 目录下的文件列表
+    // 按当前语言包源（github/gitcode/custom）查询 langs 目录下的文件列表
     std::string url = langSourceApiUrl();
     if (url.empty()) return json::array();
     
@@ -903,7 +903,7 @@ inline std::string checkSourceUrl(std::string baseUrl) {
     return "";
 }
 
-// source - 查询/切换语言包源（github / gitee / custom，custom 设置时在线检测）
+// source - 查询/切换语言包源（github / gitcode / custom，custom 设置时在线检测）
 inline int cmdSource(const std::string& name, const std::string& url) {
     if (name.empty()) {
         std::cout << trf("displaylang.source_current", "Language pack source: {0}", {langSource()}) << std::endl;
@@ -914,8 +914,8 @@ inline int cmdSource(const std::string& name, const std::string& url) {
         }
         return 0;
     }
-    if (name != "github" && name != "gitee" && name != "custom") {
-        std::cerr << trf("displaylang.source_invalid", "Invalid source: {0} (expected github, gitee or custom)", {name}) << std::endl;
+    if (name != "github" && name != "gitcode" && name != "custom") {
+        std::cerr << trf("displaylang.source_invalid", "Invalid source: {0} (expected github, gitcode or custom)", {name}) << std::endl;
         return 1;
     }
     json config = loadConfig();
