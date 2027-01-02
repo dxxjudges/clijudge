@@ -49,10 +49,10 @@ jobs:
           fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          printf '%s\n' "${GITCODE_SSH_KEY}" > ~/.ssh/gitcode_key
+          printf '%s\n' "${GITCODE_SSH_KEY}" | tr -d '\r' > ~/.ssh/gitcode_key
           chmod 600 ~/.ssh/gitcode_key
           if [ -n "${GITCODE_KNOWN_HOSTS}" ]; then
-            printf '%s\n' "${GITCODE_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+            printf '%s\n' "${GITCODE_KNOWN_HOSTS}" | tr -d '\r' > ~/.ssh/known_hosts
           else
             ssh-keyscan -t rsa,ecdsa,ed25519 gitcode.com > ~/.ssh/known_hosts 2>/dev/null
           fi
