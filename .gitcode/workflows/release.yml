@@ -1,0 +1,112 @@
+name: Release
+
+# GitCode 侧唯一流水线：只负责 Release 发布（v* 标签推送触发），不承担日常 CI/CD。
+# 说明：GitCode Action 的 Workflow 必须放在 .gitcode/workflows/ 下（不是 ./workflows/）。
+# 令牌：仓库 Secrets 里的 GITCODE_TOKEN（GitCode 私人令牌，具备仓库读写权限）。
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Publish Release
+    # 双保险：即使触发器按分支命中，也只在 v* 标签上执行（严格限定 Release 用途）
+    if: startsWith(atomgit.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag
+        run: |
+          set -euo pipefail
+          TAG="${ATOMGIT_REF:-refs/tags/unknown}"
+          TAG="${TAG#refs/tags/}"
+          case "$TAG" in
+            v*) echo "发布标签: $TAG" ;;
+            *) echo "::error::本流水线只发布 v* 标签，当前为 $TAG"; exit 1 ;;
+          esac
+
+      - name: Unit tests
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -Wall -I include -o judge_tests tests/test_judge.cpp
+          ./judge_tests
+
+      - name: Build Linux x64 binary
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -Wall -I include -o clijudge src/main.cpp
+          sha256sum clijudge > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitCode release
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${ATOMGIT_REF:-refs/tags/unknown}"
+          TAG="${TAG#refs/tags/}"
+          PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          if [ -n "$PREV" ]; then RANGE="${PREV}..HEAD"; else RANGE="HEAD"; fi
+          git log --pretty=format:'- %s' "$RANGE" > changelog.txt
+          {
+            echo "对应 GitHub Release：https://github.com/dxxjudges/clijudge/releases/tag/${TAG}"
+            echo
+            echo "## 变更"
+            echo
+            cat changelog.txt
+            echo
+            echo "## Linux x64 二进制校验（SHA-256）"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "> 代码仓库已从 Gitee 迁移至 GitCode：gitcode.com/dxxjudges/clijudge"
+          } > release-body.md
+
+          if [ -z "${GITCODE_TOKEN:-}" ]; then
+            echo "::error::缺少 Secret GITCODE_TOKEN（GitCode 私人令牌，需仓库读写权限）"
+            exit 1
+          fi
+
+          export TAG
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request
+
+          repo = "dxxjudges/clijudge"
+          tag = os.environ["TAG"]
+          body = open("release-body.md", encoding="utf-8").read()
+          token = os.environ["GITCODE_TOKEN"]
+          payload = {
+              "tag_name": tag,
+              "name": tag,
+              "body": body,
+              "target_commitish": "main",
+              "prerelease": False,
+          }
+          url = "https://gitcode.com/api/v5/repos/%s/releases?access_token=%s" % (
+              repo, urllib.parse.quote(token, safe=""))
+          req = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json; charset=utf-8", "Accept": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  data = json.load(resp)
+          except urllib.error.HTTPError as e:
+              print("创建 Release 失败：HTTP %s" % e.code)
+              print(e.read().decode("utf-8", "replace"))
+              raise SystemExit(1)
+          print("GitCode Release 已创建：%s（tag=%s）" % (data.get("name", tag), data.get("tag_name", tag)))
+          PY

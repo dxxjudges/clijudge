@@ -1,0 +1,80 @@
+name: Sync to GitCode
+
+# GitHub（主仓库）→ GitCode（镜像仓库）代码同步
+# 触发时机：GitHub CI（Build and Release）成功结束之后；也可手动触发
+# 认证方式：SSH 私钥 + known_hosts，来自 GitHub Secrets
+#   GITCODE_SSH_KEY       GitCode 侧部署公钥对应的私钥（OpenSSH 格式）
+#   GITCODE_KNOWN_HOSTS   gitcode.com 的 known_hosts 行（缺省时用 ssh-keyscan 现取）
+
+on:
+  workflow_run:
+    workflows: ["Build and Release"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-to-gitcode
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Push main + tags to GitCode
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+
+    env:
+      GITCODE_REPO: git@gitcode.com:dxxjudges/clijudge.git
+      GITCODE_BRANCH: main
+
+    steps:
+      - name: Checkout（完整历史与标签）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Configure SSH for gitcode.com
+        env:
+          GITCODE_SSH_KEY: ${{ secrets.GITCODE_SSH_KEY }}
+          GITCODE_KNOWN_HOSTS: ${{ secrets.GITCODE_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITCODE_SSH_KEY}" ]; then
+            echo "::error::缺少 Secret GITCODE_SSH_KEY（用 scripts/set_gitcode_secrets.ps1 上传）"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${GITCODE_SSH_KEY}" > ~/.ssh/gitcode_key
+          chmod 600 ~/.ssh/gitcode_key
+          if [ -n "${GITCODE_KNOWN_HOSTS}" ]; then
+            printf '%s\n' "${GITCODE_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -t rsa,ecdsa,ed25519 gitcode.com > ~/.ssh/known_hosts 2>/dev/null
+          fi
+          chmod 600 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<'SSH_CONFIG'
+          Host gitcode.com
+            HostName gitcode.com
+            User git
+            IdentityFile ~/.ssh/gitcode_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          SSH_CONFIG
+          chmod 600 ~/.ssh/config
+          ssh -o BatchMode=yes -T git@gitcode.com || true
+
+      - name: Push branches and tags
+        run: |
+          set -euo pipefail
+          git remote add gitcode "${GITCODE_REPO}" 2>/dev/null || git remote set-url gitcode "${GITCODE_REPO}"
+          git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'
+          # 分支（main / languages 等长期分支）
+          git push --force gitcode '+refs/remotes/origin/*:refs/heads/*'
+          # 标签（v* 版本标签会触发 GitCode 侧 Release 流水线）
+          git push --force --tags gitcode
+          echo "已同步到 ${GITCODE_REPO}：HEAD=$(git rev-parse --short HEAD)"
