@@ -196,7 +196,7 @@
       "source": "语言包源",
       "source_current": "语言包源: {0}",
       "source_current_url": "语言包源 URL: {0}",
-      "source_invalid": "无效的源: {0}（应为 github、gitee 或 custom）",
+      "source_invalid": "无效的源: {0}（应为 github、gitcode 或 custom）",
       "source_invalid_url": "无效的源 URL: {0}（必须以 http:// 或 https:// 开头）",
       "source_not_pack": "源检测失败: {0} 未提供合法的语言包",
       "source_save_failed": "保存语言源设置失败。",
